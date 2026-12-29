@@ -23,11 +23,31 @@ export async function dbSave(proj) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).put(payload);
-      tx.oncomplete = () => resolve(payload);
-      tx.onerror = () => reject(tx.error);
+      tx.oncomplete = () => { db.close(); resolve(payload); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
     });
   } catch {
     localStorage.setItem(`af3_proj_${proj.id}`, JSON.stringify(payload));
     return payload;
   }
+}
+
+export async function dbLoad(id) {
+  try {
+    const db = await openDB();
+    const stored = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(id);
+      req.onsuccess = () => { db.close(); resolve(req.result || null); };
+      req.onerror = () => { db.close(); reject(req.error); };
+    });
+    if (stored) return stored;
+  } catch (error) {
+    const fallback = localStorage.getItem(`af3_proj_${id}`);
+    if (fallback) return JSON.parse(fallback);
+    if (window.indexedDB) throw error;
+  }
+
+  const fallback = localStorage.getItem(`af3_proj_${id}`);
+  return fallback ? JSON.parse(fallback) : null;
 }
