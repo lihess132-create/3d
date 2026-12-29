@@ -37,19 +37,57 @@ body {
     min-height: 32px;
   }
 
-  footer {
-    max-width: calc(100vw - 8rem);
+  .studio-status {
+    max-width: calc(100vw - 10rem);
+  }
+
+  .studio-inspector {
+    bottom: 5.75rem;
+  }
+
+  .studio-joystick {
+    bottom: 4.25rem;
   }
 }
 
 @media (orientation: portrait) and (max-width: 900px) {
   /* Leave the bottom controls exposed instead of hiding them behind the footer. */
-  footer {
-    bottom: 0.25rem;
+  .studio-status {
+    bottom: 0.35rem;
   }
 
   aside.absolute.right-3,
   aside.absolute.left-3 {
-    max-height: calc(100vh - 12rem);
+    max-height: calc(100vh - 13rem);
+  }
+
+  .studio-inspector {
+    top: 4.25rem;
+    bottom: 6.25rem;
+  }
+
+  .studio-joystick {
+    bottom: 4.75rem;
+  }
+}
+
+@media (max-width: 560px) {
+  .studio-status {
+    left: auto;
+    right: 0.5rem;
+    transform: none;
+    max-width: calc(100vw - 11.5rem);
+  }
+
+  .studio-status span {
+    white-space: nowrap;
+  }
+
+  .studio-inspector {
+    width: min(18.5rem, calc(100vw - 5rem));
+  }
+
+  .studio-joystick {
+    left: 0.5rem;
   }
 }

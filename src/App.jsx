@@ -17,7 +17,7 @@ import {
   applyGentleLaplacian, buildStrokeGeometry, buildWeldedVertexHash,
   computeCapsuleSkinWeights, disposeMeshResources, ensureNonIndexed,
   evalFalloff, generateAutoRigBones, getTriCount, repairMissingSkinWeights, safeDeleteTriangles,
-  subdivideGeometry1x,
+  subdivideGeometry1x, applyLocalLaplacian, smoothWeldedNormals,
 } from './utils/geometry.js';
 import { dbLoad, dbSave } from './utils/storage.js';
 import StudioErrorBoundary from './components/StudioErrorBoundary.jsx';
@@ -134,6 +134,8 @@ function AetherFormStudio() {
     sculptHash: null, sculptTarget: null, sculptStartPos: null, sculptGrabOrigin: null, sculptGrabPlane: null,
     undoStack: [], redoStack: [],
     playTime: 0,
+    lastSculptAt: 0,
+    sculptLastWorldPt: null,
     // synced refs
     toolRef: 'draw', planeModeRef: 'camera', mirrorRef: { x: true, y: false, z: false, offset: 0, showPlane: false },
     drawOptsRef: drawOpts, sculptModeRef: sculptMode, sculptOptsRef: sculptOpts,
@@ -588,9 +590,12 @@ function AetherFormStudio() {
         void isMirrored;
 
         if (mode === 'smooth') {
-          applyGentleLaplacian(geo, clamp(strength * 2.5, 0.05, 0.5));
+          applyLocalLaplacian(geo, lCenter, radius, clamp(strength * 2.5, 0.05, 0.5), falloff);
           return;
         }
+        const grabDelta = mode === 'grab' && eng.sculptLastWorldPt
+          ? worldPt.clone().sub(eng.sculptLastWorldPt).applyMatrix4(invM)
+          : null;
         hash.forEach((indices) => {
           const idx0 = indices[0];
           const v = new THREE.Vector3(pos.getX(idx0), pos.getY(idx0), pos.getZ(idx0));
@@ -600,6 +605,12 @@ function AetherFormStudio() {
           if (mode === 'flatten') {
             const distPlane = v.clone().sub(lCenter).dot(lNorm);
             v.addScaledVector(lNorm, -distPlane * w * 0.4);
+          } else if (mode === 'grab' && grabDelta) {
+            v.addScaledVector(grabDelta, w * clamp(strength * 4, 0.2, 1));
+          } else if (mode === 'inflate') {
+            v.addScaledVector(lNorm, strength * w);
+          } else if (mode === 'crease') {
+            v.addScaledVector(lNorm, -strength * w * 1.25);
           } else {
             v.addScaledVector(lNorm, dirSign * strength * w);
           }
@@ -614,7 +625,8 @@ function AetherFormStudio() {
         applyCenter(mPt, mN, true);
       }
       pos.needsUpdate = true;
-      geo.computeVertexNormals();
+      smoothWeldedNormals(geo);
+      eng.sculptLastWorldPt = worldPt.clone();
     };
 
     const rebuildPreview = () => {
@@ -662,6 +674,7 @@ function AetherFormStudio() {
         eng.isSculpting = true;
         eng.sculptHash = buildWeldedVertexHash(target.geometry);
         eng.sculptStartPos = new Float32Array(target.geometry.attributes.position.array);
+        eng.sculptLastWorldPt = null;
         applySculptStep(e.clientX, e.clientY);
       } else if (tMode === 'select' || tMode === 'pose') {
         setRay(e.clientX, e.clientY);
@@ -758,6 +771,9 @@ function AetherFormStudio() {
       } else { eng.brushRing.visible = false; eng.mirrorRing.visible = false; }
 
       if (eng.isSculpting) {
+        const now = performance.now();
+        if (now - eng.lastSculptAt < 16) return;
+        eng.lastSculptAt = now;
         applySculptStep(e.clientX, e.clientY);
         return;
       }
@@ -788,6 +804,7 @@ function AetherFormStudio() {
           });
         }
         eng.sculptHash = null; eng.sculptStartPos = null;
+        eng.sculptLastWorldPt = null;
         return;
       }
 
@@ -862,6 +879,20 @@ function AetherFormStudio() {
       if (elapsed > 700) {
         const fps = Math.round((frames * 1000) / elapsed);
         setTelemetry((p) => ({ ...p, fps: Number.isFinite(fps) ? fps : 0, calls: renderer.info.render.calls }));
+        if (!eng.settingsRef?.legacyMode && Number.isFinite(fps) && fps > 0) {
+          const targetRatio = fps < 38
+            ? 1
+            : fps < 50
+              ? 1.25
+              : Math.min(window.devicePixelRatio || 1, 2);
+          const currentRatio = renderer.getPixelRatio();
+          if (Math.abs(currentRatio - targetRatio) > 0.15) {
+            renderer.setPixelRatio(targetRatio);
+            const nw = mountRef.current?.clientWidth || window.innerWidth;
+            const nh = mountRef.current?.clientHeight || window.innerHeight;
+            renderer.setSize(nw, nh, false);
+          }
+        }
         frames = 0; lastT = now;
       }
     };
@@ -975,6 +1006,8 @@ function AetherFormStudio() {
       case 'icosahedron': geo = new THREE.IcosahedronGeometry(0.95, 2); break;
       default: geo = new THREE.BoxGeometry(1.4, 1.4, 1.4);
     }
+    geo.computeVertexNormals();
+    smoothWeldedNormals(geo);
     const mat = new THREE.MeshStandardMaterial({ color: activeColor, roughness, metalness, side: THREE.DoubleSide });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(0, 1.0, 0);
@@ -1204,6 +1237,10 @@ function AetherFormStudio() {
             const importedRoot = gltf.scene;
             importedRoot.traverse((child) => {
               if (!child.isMesh) return;
+              if (child.geometry?.attributes?.position) {
+                child.geometry.computeVertexNormals();
+                smoothWeldedNormals(child.geometry);
+              }
               child.castShadow = true;
               child.receiveShadow = true;
               const materials = Array.isArray(child.material) ? child.material : [child.material];
@@ -1234,6 +1271,10 @@ function AetherFormStudio() {
           const obj = new OBJLoader().parse(await file.text());
           obj.traverse((child) => {
             if (!child.isMesh) return;
+            if (child.geometry?.attributes?.position) {
+              child.geometry.computeVertexNormals();
+              smoothWeldedNormals(child.geometry);
+            }
             const mats = Array.isArray(child.material) ? child.material : [child.material];
             if (!child.material || mats.every((mat) => !mat)) {
               child.material = new THREE.MeshStandardMaterial({ color: activeColor, roughness, metalness, side: THREE.DoubleSide });
@@ -1249,6 +1290,7 @@ function AetherFormStudio() {
           const { STLLoader } = await import('three/examples/jsm/loaders/STLLoader.js');
           const geo = new STLLoader().parse(await file.arrayBuffer());
           geo.computeVertexNormals();
+          smoothWeldedNormals(geo);
           const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: activeColor, roughness: 0.5, metalness: 0, side: THREE.DoubleSide }));
           const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported' };
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
@@ -1257,6 +1299,7 @@ function AetherFormStudio() {
           const { PLYLoader } = await import('three/examples/jsm/loaders/PLYLoader.js');
           const geo = new PLYLoader().parse(await file.arrayBuffer());
           geo.computeVertexNormals();
+          smoothWeldedNormals(geo);
           const hasVertexColor = !!geo.attributes.color;
           const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
             color: hasVertexColor ? '#ffffff' : activeColor,
@@ -1531,7 +1574,7 @@ function AetherFormStudio() {
 
       {/* RIGHT INSPECTOR */}
       {rightOpen && (
-        <aside className={`absolute ${isRTL ? 'left-3' : 'right-3'} top-16 bottom-16 z-20 w-72 sm:w-80 flex flex-col rounded-xl border border-[#283044] bg-[#151922]/92 backdrop-blur-md shadow-2xl overflow-hidden`}>
+        <aside className={`studio-inspector absolute ${isRTL ? 'left-3' : 'right-3'} top-16 bottom-20 z-20 w-72 sm:w-80 flex flex-col rounded-xl border border-[#283044] bg-[#151922]/92 backdrop-blur-md shadow-2xl overflow-hidden`}>
           <div className="flex border-b border-[#283044] bg-[#0d0f14]/60 text-[10px]">
             {[
               { id: 'tool', label: t.tabTool, icon: Sliders },
@@ -1704,7 +1747,7 @@ function AetherFormStudio() {
 
       {/* FIXED BOTTOM-LEFT 2D TOUCH JOYSTICK (NEVER FLIPS IN RTL) */}
       {showJoystick && (
-        <div dir="ltr" className="absolute left-4 bottom-14 z-20 p-2 rounded-2xl border border-[#283044] bg-[#151922]/90 backdrop-blur-md shadow-2xl flex flex-col items-center gap-1">
+        <div dir="ltr" className="studio-joystick absolute left-4 bottom-16 z-20 p-2 rounded-2xl border border-[#283044] bg-[#151922]/90 backdrop-blur-md shadow-2xl flex flex-col items-center gap-1">
           <div className="flex gap-1">{['move', 'rotate', 'scale'].map((m) => <button key={m} onClick={() => setJoystickMode(m)} className={`px-1.5 py-0.5 rounded text-[9px] uppercase font-bold ${joystickMode === m ? 'bg-[#4f8cff]/25 text-[#4f8cff]' : 'text-slate-400'}`}>{m}</button>)}</div>
           <div className="grid grid-cols-3 gap-1">
             <div /><button onClick={() => handleJoystickNudge(0, -1)} className="w-8 h-8 rounded-lg bg-[#0d0f14] border border-[#283044]">▲</button><div />
@@ -1717,7 +1760,7 @@ function AetherFormStudio() {
       )}
 
       {/* BOTTOM TELEMETRY */}
-      <footer className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 px-3.5 py-1.5 rounded-full border border-[#283044] bg-[#151922]/90 backdrop-blur-md text-[10px] shadow-xl">
+      <footer className="studio-status absolute bottom-2 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 px-3.5 py-1.5 rounded-full border border-[#283044] bg-[#151922]/90 backdrop-blur-md text-[10px] shadow-xl">
         <button onClick={() => setShowJoystick((j) => !j)} className="flex items-center gap-1 hover:text-[#4f8cff]"><Gamepad2 className="w-3.5 h-3.5" />{t.joystick}</button>
         <span className="font-mono text-slate-400">{telemetry.fps} FPS · {telemetry.tris} tris · {telemetry.calls} dc</span>
       </footer>
