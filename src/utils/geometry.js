@@ -188,6 +188,76 @@ export function applyGentleLaplacian(geo, factor = 0.25) {
   pos.needsUpdate = true;
 }
 
+export function applyLocalLaplacian(geo, center, radius, factor = 0.25, falloff = 'smooth') {
+  const pos = geo.attributes.position;
+  if (!pos || !center) return;
+  const hash = buildWeldedVertexHash(geo);
+  const nextPos = new Float32Array(pos.array);
+  const neighborSums = new Float32Array(pos.count * 3);
+  const neighborCounts = new Uint32Array(pos.count);
+
+  const index = geo.index;
+  const triangleCount = Math.floor((index?.count ?? pos.count) / 3);
+  for (let t = 0; t < triangleCount; t++) {
+    const offset = t * 3;
+    const i0 = index ? index.getX(offset) : offset;
+    const i1 = index ? index.getX(offset + 1) : offset + 1;
+    const i2 = index ? index.getX(offset + 2) : offset + 2;
+    for (const [a, b] of [[i0, i1], [i1, i2], [i2, i0]]) {
+      neighborSums[a * 3] += pos.getX(b);
+      neighborSums[a * 3 + 1] += pos.getY(b);
+      neighborSums[a * 3 + 2] += pos.getZ(b);
+      neighborCounts[a]++;
+      neighborSums[b * 3] += pos.getX(a);
+      neighborSums[b * 3 + 1] += pos.getY(a);
+      neighborSums[b * 3 + 2] += pos.getZ(a);
+      neighborCounts[b]++;
+    }
+  }
+
+  hash.forEach((indices) => {
+    const idx = indices[0];
+    const v = new THREE.Vector3(pos.getX(idx), pos.getY(idx), pos.getZ(idx));
+    const d = v.distanceTo(center);
+    if (d >= radius) return;
+    let sx = 0, sy = 0, sz = 0, sc = 0;
+    for (const i of indices) {
+      sx += neighborSums[i * 3]; sy += neighborSums[i * 3 + 1]; sz += neighborSums[i * 3 + 2]; sc += neighborCounts[i];
+    }
+    if (!sc) return;
+    const w = evalFalloff(d, radius, falloff) * clamp(factor, 0.05, 0.75);
+    const vx = v.x * (1 - w) + (sx / sc) * w;
+    const vy = v.y * (1 - w) + (sy / sc) * w;
+    const vz = v.z * (1 - w) + (sz / sc) * w;
+    for (const i of indices) {
+      nextPos[i * 3] = vx;
+      nextPos[i * 3 + 1] = vy;
+      nextPos[i * 3 + 2] = vz;
+    }
+  });
+  pos.array.set(nextPos);
+  pos.needsUpdate = true;
+  smoothWeldedNormals(geo);
+}
+
+export function smoothWeldedNormals(geo) {
+  geo.computeVertexNormals();
+  if (!geo.attributes.normal) return;
+  const pos = geo.attributes.position;
+  const normal = geo.attributes.normal;
+  const hash = buildWeldedVertexHash(geo);
+  hash.forEach((indices) => {
+    if (indices.length < 2) return;
+    const n = new THREE.Vector3();
+    for (const i of indices) n.add(new THREE.Vector3(normal.getX(i), normal.getY(i), normal.getZ(i)));
+    if (n.lengthSq() < 1e-12) return;
+    n.normalize();
+    for (const i of indices) normal.setXYZ(i, n.x, n.y, n.z);
+  });
+  normal.needsUpdate = true;
+  pos.needsUpdate = true;
+}
+
 // ============================================================================
 // 4. PARALLEL-TRANSPORT 3D STROKE BUILDER
 // ============================================================================

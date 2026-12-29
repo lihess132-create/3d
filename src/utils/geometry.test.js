@@ -1,7 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { computeCapsuleSkinWeights, getTriCount, repairMissingSkinWeights, subdivideGeometry1x } from './geometry.js';
+import {
+  applyLocalLaplacian,
+  computeCapsuleSkinWeights,
+  getTriCount,
+  repairMissingSkinWeights,
+  smoothWeldedNormals,
+  subdivideGeometry1x,
+} from './geometry.js';
+
+test('local smoothing changes only vertices inside the brush radius', () => {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+    0, 0, 0, 2, 0, 0, 0, 2, 0,
+  ], 3));
+
+  applyLocalLaplacian(geometry, new THREE.Vector3(0, 0, 0), 0.75, 0.5, 'smooth');
+  const pos = geometry.attributes.position;
+  assert.ok(pos.getX(0) > 0);
+  assert.equal(pos.getX(1), 2);
+  assert.equal(pos.getY(2), 2);
+  geometry.dispose();
+});
+
+test('welded normals avoid visible face seams on copied triangle vertices', () => {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+    0, 0, 0, 1, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 1, 0, -1, 0, 0,
+  ], 3));
+  smoothWeldedNormals(geometry);
+  const normal = geometry.attributes.normal;
+  assert.ok(normal);
+  const first = [normal.getX(0), normal.getY(0), normal.getZ(0)];
+  const weldedCopy = [normal.getX(3), normal.getY(3), normal.getZ(3)];
+  assert.ok(Math.abs(first[0] - weldedCopy[0]) < 1e-6);
+  assert.ok(Math.abs(first[1] - weldedCopy[1]) < 1e-6);
+  assert.ok(Math.abs(first[2] - weldedCopy[2]) < 1e-6);
+  geometry.dispose();
+});
 
 test('subdivision respects the triangle safety cap', () => {
   const geometry = new THREE.BufferGeometry();
