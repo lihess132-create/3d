@@ -1,12 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
-import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
-import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
-import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
 import {
   PenTool, MousePointer2, Move, Rotate3d, Maximize2, Waves, Eraser,
   Layers, Sliders, Palette, Sparkles, Grid3x3, Eye, EyeOff, Trash2,
@@ -22,10 +16,10 @@ import {
 import {
   applyGentleLaplacian, buildStrokeGeometry, buildWeldedVertexHash,
   computeCapsuleSkinWeights, disposeMeshResources, ensureNonIndexed,
-  evalFalloff, generateAutoRigBones, getTriCount, safeDeleteTriangles,
+  evalFalloff, generateAutoRigBones, getTriCount, repairMissingSkinWeights, safeDeleteTriangles,
   subdivideGeometry1x,
 } from './utils/geometry.js';
-import { dbSave } from './utils/storage.js';
+import { dbLoad, dbSave } from './utils/storage.js';
 import StudioErrorBoundary from './components/StudioErrorBoundary.jsx';
 
 // ============================================================================
@@ -184,17 +178,20 @@ function AetherFormStudio() {
     let tris = 0, verts = 0;
     eng.objectsMap.forEach((obj, id) => {
       let ot = 0, ov = 0;
+      let isSkinned = false;
       obj.traverse((c) => {
+        if (c.isSkinnedMesh) isSkinned = true;
         if (c.isMesh && c.geometry) {
           ot += getTriCount(c.geometry);
           ov += c.geometry.attributes.position?.count || 0;
         }
       });
       tris += ot; verts += ov;
-      list.push({ id, name: obj.userData.name || id, kind: obj.userData.kind || 'primitive', visible: obj.visible, isSkinned: !!obj.isSkinnedMesh, tris: ot, verts: ov });
+      list.push({ id, name: obj.userData.name || id, kind: obj.userData.kind || 'primitive', visible: obj.visible, isSkinned, tris: ot, verts: ov });
     });
     setObjectsMeta(list);
     setTelemetry((p) => ({ ...p, tris, verts }));
+    setSaveStatus('unsaved');
   }, []);
 
   const refreshBonesMeta = useCallback(() => {
@@ -325,13 +322,13 @@ function AetherFormStudio() {
     const container = mountRef.current;
     if (!container) return;
     const eng = engineRef.current;
+    let cancelled = false;
 
     let renderer;
     try {
       renderer = new THREE.WebGLRenderer({
         antialias: !settings.legacyMode,
         alpha: true,
-        preserveDrawingBuffer: true,
         powerPreference: 'high-performance',
       });
     } catch (err) {
@@ -417,8 +414,59 @@ function AetherFormStudio() {
     scene.add(brushRing, mirrorRing);
     eng.brushRing = brushRing; eng.mirrorRing = mirrorRing;
 
+    eng.bonesGroup.userData.kind = 'rigBones';
     scene.add(eng.previewGroup, eng.bonesGroup);
     applyEnvPreset('studio');
+
+    const restoreProject = async () => {
+      try {
+        const project = await dbLoad('current');
+        if (cancelled || !project?.data || eng.objectsMap.size) return;
+        const restored = await new THREE.ObjectLoader().parseAsync(project.data);
+        if (cancelled || eng.objectsMap.size) return;
+        restored.updateMatrixWorld(true);
+        let repairedRigs = 0;
+        restored.traverse((child) => {
+          if (repairMissingSkinWeights(child, weightSharpness, sideMask)) repairedRigs++;
+        });
+
+        const savedRoots = [...restored.children];
+        savedRoots.forEach((root) => {
+          if (root.userData?.id) {
+            eng.scene.add(root);
+            eng.objectsMap.set(root.userData.id, root);
+          } else if (root.userData?.kind === 'rigBones') {
+            while (root.children.length) eng.bonesGroup.add(root.children[0]);
+          }
+        });
+
+        const bones = [];
+        eng.scene.traverse((child) => {
+          if (!child.isBone || !child.userData?.boneId) return;
+          bones.push(child);
+          const marker = child.children.find((item) => item.userData?.kind === 'boneGizmo');
+          if (marker) {
+            eng.bonesMap.set(child.userData.boneId, child);
+            eng.boneGizmos.set(child.userData.boneId, marker);
+          } else {
+            registerBoneVisual(child, child.userData.boneId);
+          }
+        });
+        eng.rootBones = bones.filter((bone) => !bone.parent?.isBone);
+        rebuildSkeletonHelper();
+        setKeyframes(Array.isArray(project.keyframes) ? project.keyframes : []);
+        const selected = eng.objectsMap.has(project.selectedId) ? project.selectedId : eng.objectsMap.keys().next().value;
+        setSelectedId(selected || null);
+        setHasInteracted(eng.objectsMap.size > 0);
+        refreshSceneMeta();
+        refreshBonesMeta();
+        setSaveStatus('saved');
+        if (repairedRigs) toast(t.rigWeightsRestored, 'warning');
+      } catch (error) {
+        if (!cancelled) toast(error.message, 'error');
+      }
+    };
+    void restoreProject();
 
     const onResize = () => {
       const nw = container.clientWidth || window.innerWidth;
@@ -485,9 +533,11 @@ function AetherFormStudio() {
         const del = [];
         for (let fi = 0; fi < tc; fi++) {
           const i0 = geo.index ? geo.index.getX(fi * 3) : fi * 3;
-          const cxTri = (pos.getX(i0) + pos.getX(i0 + 1) + pos.getX(i0 + 2)) / 3;
-          const cyTri = (pos.getY(i0) + pos.getY(i0 + 1) + pos.getY(i0 + 2)) / 3;
-          const czTri = (pos.getZ(i0) + pos.getZ(i0 + 1) + pos.getZ(i0 + 2)) / 3;
+          const i1 = geo.index ? geo.index.getX(fi * 3 + 1) : i0 + 1;
+          const i2 = geo.index ? geo.index.getX(fi * 3 + 2) : i0 + 2;
+          const cxTri = (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
+          const cyTri = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
+          const czTri = (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
           if (localPt.distanceTo(new THREE.Vector3(cxTri, cyTri, czTri)) < radius) del.push(fi);
         }
         if (del.length) {
@@ -641,6 +691,7 @@ function AetherFormStudio() {
         rebuildSkeletonHelper();
         setSelectedBoneId(bid);
         refreshBonesMeta();
+        setSaveStatus('unsaved');
         setHasInteracted(true);
       } else if (tMode === 'eyedropper') {
         setRay(e.clientX, e.clientY);
@@ -810,6 +861,7 @@ function AetherFormStudio() {
     rafId = requestAnimationFrame(animate);
 
     return () => {
+      cancelled = true;
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', onResize);
       el.removeEventListener('webglcontextlost', onLost);
@@ -902,9 +954,22 @@ function AetherFormStudio() {
   const handleAutoRigAndBind = (bindImmediately = true) => {
     const eng = engineRef.current;
     const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
-    if (!mesh?.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
+    if (!mesh) { toast(t.selectMeshFirst, 'warning'); return; }
+    const sourceMeshes = [];
+    let containsSkinnedMesh = false;
+    mesh.traverse((child) => {
+      if (child.isSkinnedMesh) containsSkinnedMesh = true;
+      else if (child.isMesh && child.geometry?.attributes?.position) sourceMeshes.push(child);
+    });
+    if (containsSkinnedMesh) { toast(t.alreadyRigged, 'warning'); return; }
+    if (!sourceMeshes.length) { toast(t.noRigMeshes, 'warning'); return; }
 
     // Clear previous bones cleanly
+    eng.boneGizmos.forEach((marker) => {
+      marker.parent?.remove(marker);
+      marker.geometry.dispose();
+      marker.material.dispose();
+    });
     eng.bonesMap.clear(); eng.boneGizmos.clear(); eng.rootBones = [];
     while (eng.bonesGroup.children.length) eng.bonesGroup.remove(eng.bonesGroup.children[0]);
 
@@ -934,41 +999,109 @@ function AetherFormStudio() {
     refreshBonesMeta();
 
     if (bindImmediately) {
-      mesh.updateMatrixWorld(true);
-      const geo = mesh.geometry.clone();
-      computeCapsuleSkinWeights(geo, mesh.matrixWorld, allBones, weightSharpness, sideMask);
-      const skeleton = new THREE.Skeleton(allBones);
-      skeleton.calculateInverses();
-      const skinned = new THREE.SkinnedMesh(geo, mesh.material.clone());
-      skinned.userData = { ...mesh.userData };
-      skinned.position.copy(mesh.position);
-      skinned.rotation.copy(mesh.rotation);
-      skinned.scale.copy(mesh.scale);
-      skinned.castShadow = true; skinned.receiveShadow = true;
-      skinned.updateMatrixWorld(true);
-      skinned.add(eng.rootBones[0]);
-      skinned.bind(skeleton, skinned.matrixWorld.clone());
-      eng.scene.remove(mesh);
-      mesh.geometry.dispose();
-      eng.scene.add(skinned);
-      eng.objectsMap.set(selectedId, skinned);
+      sourceMeshes.forEach((source) => {
+        source.updateWorldMatrix(true, false);
+        const geo = new THREE.BufferGeometry().copy(source.geometry);
+        computeCapsuleSkinWeights(geo, source.matrixWorld, allBones, weightSharpness, sideMask);
+        const material = Array.isArray(source.material)
+          ? source.material.map((item) => item.clone())
+          : source.material.clone();
+        const skinned = new THREE.SkinnedMesh(geo, material);
+        skinned.name = source.name;
+        skinned.userData = { ...source.userData };
+        if (source.morphTargetInfluences) skinned.morphTargetInfluences = [...source.morphTargetInfluences];
+        if (source.morphTargetDictionary) skinned.morphTargetDictionary = { ...source.morphTargetDictionary };
+        skinned.position.copy(source.position);
+        skinned.quaternion.copy(source.quaternion);
+        skinned.scale.copy(source.scale);
+        skinned.matrixAutoUpdate = source.matrixAutoUpdate;
+        if (!source.matrixAutoUpdate) skinned.matrix.copy(source.matrix);
+        skinned.visible = source.visible;
+        skinned.castShadow = source.castShadow;
+        skinned.receiveShadow = source.receiveShadow;
+        skinned.frustumCulled = source.frustumCulled;
+        skinned.renderOrder = source.renderOrder;
+        skinned.layers.mask = source.layers.mask;
+
+        const parent = source.parent || eng.scene;
+        parent.add(skinned);
+        while (source.children.length) skinned.add(source.children[0]);
+        source.updateWorldMatrix(true, false);
+        skinned.updateWorldMatrix(true, false);
+        const skeleton = new THREE.Skeleton(allBones);
+        skeleton.calculateInverses();
+        skinned.bind(skeleton, skinned.matrixWorld.clone());
+        parent.remove(source);
+        if (source === mesh) eng.objectsMap.set(selectedId, skinned);
+      });
       refreshSceneMeta();
       toast(isRTL ? 'تم الربط التلقائي بنجاح! اختر أي عظمة وحركها.' : 'Auto-Rig bound successfully! Select any bone to pose.', 'success');
     } else {
       toast(isRTL ? 'تم توليد العظام. عدّلها ثم اضغط ربط.' : 'Bones generated. Adjust joints then click Bind.', 'info');
     }
+    setSaveStatus('unsaved');
   };
 
   const handleSaveKeyframe = () => {
     const rots = {};
     engineRef.current.bonesMap.forEach((b, id) => { rots[id] = [b.rotation.x, b.rotation.y, b.rotation.z]; });
     setKeyframes((k) => [...k, { id: uid('kf'), rots }]);
+    setSaveStatus('unsaved');
     toast(isRTL ? 'تم حفظ لقطة الحركة' : 'Keyframe saved', 'success');
+  };
+
+  const handleSaveProject = async () => {
+    const eng = engineRef.current;
+    if (!eng.scene) return;
+    setSaveStatus('saving');
+    try {
+      const data = eng.scene.toJSON();
+      const projectRoots = new Map();
+      eng.objectsMap.forEach((object, id) => {
+        projectRoots.set(object.uuid, {
+          id,
+          name: object.userData.name || id,
+          kind: object.userData.kind || 'primitive',
+        });
+      });
+      const keepProjectObjects = (objects) => {
+        if (!Array.isArray(objects)) return [];
+        return objects.filter((object) => {
+          if (object.userData?.kind === 'rigBones') return true;
+          const metadata = projectRoots.get(object.uuid);
+          if (!metadata) return false;
+          object.userData = { ...object.userData, ...metadata };
+          return true;
+        });
+      };
+      const removeGizmos = (object) => {
+        if (!Array.isArray(object.children)) return;
+        object.children = object.children.filter((child) => child.userData?.kind !== 'boneGizmo');
+        object.children.forEach(removeGizmos);
+      };
+      data.object.children = keepProjectObjects(data.object.children);
+      data.object.children.forEach(removeGizmos);
+      delete data.object.background;
+      delete data.object.environment;
+      await dbSave({
+        id: 'current',
+        name: 'AetherForm Project',
+        data,
+        keyframes,
+        selectedId,
+      });
+      setSaveStatus('saved');
+      toast(isRTL ? 'تم حفظ المشروع على هذا الجهاز' : 'Project saved on this device', 'success');
+    } catch (error) {
+      setSaveStatus('unsaved');
+      toast(error.message, 'error');
+    }
   };
 
   const handleResetPose = () => {
     engineRef.current.bonesMap.forEach((b) => b.rotation.set(0, 0, 0));
     setIsPlaying(false);
+    setSaveStatus('unsaved');
     refreshBonesMeta();
   };
 
@@ -978,6 +1111,7 @@ function AetherFormStudio() {
       const ext = file.name.split('.').pop().toLowerCase();
       try {
         if (ext === 'glb' || ext === 'gltf') {
+          const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js');
           const url = URL.createObjectURL(file);
           new GLTFLoader().load(url, (gltf) => {
             URL.revokeObjectURL(url);
@@ -986,26 +1120,33 @@ function AetherFormStudio() {
               const box = new THREE.Box3().setFromObject(root);
               const size = box.getSize(new THREE.Vector3());
               const s = 3.0 / Math.max(size.x, size.y, size.z, 0.001);
-              root.scale.setScalar(s);
-              root.position.sub(box.getCenter(new THREE.Vector3()).multiplyScalar(s));
+              const normalizedRoot = new THREE.Group();
+              normalizedRoot.add(root);
+              normalizedRoot.scale.setScalar(s);
+              normalizedRoot.position.copy(box.getCenter(new THREE.Vector3()).multiplyScalar(-s));
+              normalizedRoot.updateMatrixWorld(true);
+              gltf.scene = normalizedRoot;
             }
+            const importedRoot = gltf.scene;
             const id = uid('imp');
-            root.userData = { id, name: file.name, kind: 'imported' };
-            root.traverse((c) => {
+            importedRoot.userData = { id, name: file.name, kind: 'imported' };
+            importedRoot.traverse((c) => {
               if (c.isBone) registerBoneVisual(c, uid('bone'));
             });
-            eng.scene.add(root); eng.objectsMap.set(id, root);
+            eng.scene.add(importedRoot); eng.objectsMap.set(id, importedRoot);
             setSelectedId(id); setHasInteracted(true);
             refreshSceneMeta(); refreshBonesMeta();
             toast(`${isRTL ? 'تم استيراد' : 'Imported'} ${file.name}`, 'success');
           }, undefined, (e) => { URL.revokeObjectURL(url); toast(e.message, 'error'); });
         } else if (ext === 'obj') {
+          const { OBJLoader } = await import('three/examples/jsm/loaders/OBJLoader.js');
           const obj = new OBJLoader().parse(await file.text());
           const id = uid('imp');
           obj.userData = { id, name: file.name, kind: 'imported' };
           eng.scene.add(obj); eng.objectsMap.set(id, obj);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
         } else if (ext === 'stl') {
+          const { STLLoader } = await import('three/examples/jsm/loaders/STLLoader.js');
           const geo = new STLLoader().parse(await file.arrayBuffer());
           geo.computeVertexNormals();
           const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: activeColor, roughness: 0.5 }));
@@ -1013,6 +1154,7 @@ function AetherFormStudio() {
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
         } else if (ext === 'ply') {
+          const { PLYLoader } = await import('three/examples/jsm/loaders/PLYLoader.js');
           const geo = new PLYLoader().parse(await file.arrayBuffer());
           geo.computeVertexNormals();
           const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: '#fff', vertexColors: !!geo.attributes.color }));
@@ -1031,34 +1173,97 @@ function AetherFormStudio() {
     }
   };
 
-  const handleExportGLB = () => {
-    const grp = new THREE.Group();
-    engineRef.current.objectsMap.forEach((o) => { if (o.visible) grp.add(o.clone()); });
-    new GLTFExporter().parse(grp, (res) => {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([res], { type: 'model/gltf-binary' }));
-      a.download = 'aetherform_v3.glb'; a.click();
-      toast('Exported .GLB', 'success');
-    }, (e) => toast(e.message, 'error'), { binary: true });
+  const handleExportGLB = async () => {
+    try {
+      const { GLTFExporter } = await import('three/examples/jsm/exporters/GLTFExporter.js');
+      const eng = engineRef.current;
+      const items = [...eng.objectsMap.values()].filter((object) => object.visible);
+      let hasSkinnedMesh = false;
+      items.forEach((object) => object.traverse((child) => {
+        if (child.isSkinnedMesh) hasSkinnedMesh = true;
+      }));
+      if (hasSkinnedMesh && eng.bonesGroup.children.length) items.push(eng.bonesGroup);
+      const gizmos = [];
+      eng.scene.traverse((child) => {
+        if (child.userData?.kind === 'boneGizmo') {
+          gizmos.push([child, child.visible]);
+          child.visible = false;
+        }
+      });
+      const restoreGizmos = () => gizmos.forEach(([gizmo, visible]) => { gizmo.visible = visible; });
+      new GLTFExporter().parse(items, (res) => {
+        restoreGizmos();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([res], { type: 'model/gltf-binary' }));
+        a.download = 'aetherform_v3.glb'; a.click();
+        toast('Exported .GLB', 'success');
+      }, (error) => {
+        restoreGizmos();
+        toast(error.message, 'error');
+      }, { binary: true });
+    } catch (error) {
+      toast(error.message, 'error');
+    }
   };
 
-  const handleExportOBJ = () => {
-    const grp = new THREE.Group();
-    engineRef.current.objectsMap.forEach((o) => { if (o.visible) grp.add(o.clone()); });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([new OBJExporter().parse(grp)], { type: 'text/plain' }));
-    a.download = 'aetherform_v3.obj'; a.click();
+  const handleExportOBJ = async () => {
+    try {
+      const { OBJExporter } = await import('three/examples/jsm/exporters/OBJExporter.js');
+      const grp = new THREE.Group();
+      engineRef.current.objectsMap.forEach((o) => { if (o.visible) grp.add(o.clone()); });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([new OBJExporter().parse(grp)], { type: 'text/plain' }));
+      a.download = 'aetherform_v3.obj'; a.click();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
   };
 
   const handleExportPNG = () => {
     const eng = engineRef.current;
     const oldBg = eng.scene.background;
+    const oldTarget = eng.renderer.getRenderTarget();
+    const size = eng.renderer.getDrawingBufferSize(new THREE.Vector2());
+    const width = Math.max(1, Math.floor(size.x));
+    const height = Math.max(1, Math.floor(size.y));
+    const target = new THREE.WebGLRenderTarget(width, height, {
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: true,
+    });
+    target.texture.colorSpace = THREE.SRGBColorSpace;
     if (transparentPng) eng.scene.background = null;
-    eng.renderer.render(eng.scene, eng.activeCam);
-    const a = document.createElement('a');
-    a.href = eng.renderer.domElement.toDataURL('image/png');
-    a.download = 'aetherform_v3.png'; a.click();
-    if (transparentPng) eng.scene.background = oldBg;
+    try {
+      eng.renderer.setRenderTarget(target);
+      eng.renderer.render(eng.scene, eng.activeCam);
+      const pixels = new Uint8Array(width * height * 4);
+      eng.renderer.readRenderTargetPixels(target, 0, 0, width, height, pixels);
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      const image = ctx.createImageData(width, height);
+      for (let y = 0; y < height; y++) {
+        const sourceStart = (height - 1 - y) * width * 4;
+        image.data.set(pixels.subarray(sourceStart, sourceStart + width * 4), y * width * 4);
+      }
+      ctx.putImageData(image, 0, 0);
+      canvas.toBlob((blob) => {
+        if (!blob) { toast('PNG export failed', 'error'); return; }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'aetherform_v3.png';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }, 'image/png');
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      eng.renderer.setRenderTarget(oldTarget);
+      eng.scene.background = oldBg;
+      target.dispose();
+    }
   };
 
   const handleClearScene = () => {
@@ -1078,10 +1283,12 @@ function AetherFormStudio() {
     if (bone) {
       bone.rotation.y += dx * 0.12; bone.rotation.x += dy * 0.12;
       refreshBonesMeta();
+      setSaveStatus('unsaved');
     } else if (obj) {
       if (joystickMode === 'move') { obj.position.x += dx * 0.12; obj.position.y -= dy * 0.12; }
       else if (joystickMode === 'rotate') { obj.rotation.y += dx * 0.1; obj.rotation.x += dy * 0.1; }
       else obj.scale.setScalar(Math.max(0.1, obj.scale.x + (dx - dy) * 0.05));
+      setSaveStatus('unsaved');
     } else {
       eng.controls.target.x += dx * 0.15; eng.controls.target.y -= dy * 0.15;
     }
@@ -1171,6 +1378,10 @@ function AetherFormStudio() {
         <div className="flex items-center gap-1">
           <button onClick={() => setLang((l) => (l === 'ar' ? 'en' : 'ar'))} className="px-2 py-1 rounded border border-[#283044] text-[10px] font-bold flex items-center gap-1"><Globe className="w-3.5 h-3.5 text-[#22d3ee]" />{lang === 'ar' ? 'EN' : 'عربي'}</button>
           <button onClick={() => fileInputRef.current?.click()} title={t.importBtn} className="p-1.5 rounded hover:bg-white/10"><Upload className="w-4 h-4" /></button>
+          <button onClick={handleSaveProject} title={t.saveBtn} aria-label={t.saveBtn} className="px-2 py-1 rounded border border-[#283044] hover:border-[#4f8cff] text-[10px] font-bold flex items-center gap-1.5">
+            <Save className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">{saveStatus === 'saving' ? t.saving : saveStatus === 'saved' ? t.saved : t.unsaved}</span>
+          </button>
           <button onClick={() => setShowExport(true)} title={t.exportBtn} className="p-1.5 rounded hover:bg-white/10 text-[#4f8cff]"><Download className="w-4 h-4" /></button>
           <button onClick={() => setShowSettings(true)} title={t.settings} className="p-1.5 rounded hover:bg-white/10"><Settings className="w-4 h-4" /></button>
           <button onClick={() => setRightOpen((o) => !o)} className="p-1.5 rounded hover:bg-white/10">{rightOpen ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}</button>
@@ -1323,7 +1534,7 @@ function AetherFormStudio() {
                       const v = bone ? bone.rotation[ax] : 0;
                       return (
                         <label key={ax} className="block"><div className="flex justify-between uppercase text-[10px]"><span>Rot {ax}</span><span>{v.toFixed(2)}</span></div>
-                          <input type="range" min="-3.14" max="3.14" step="0.02" value={v} onChange={(e) => { if (bone) { bone.rotation[ax] = +e.target.value; refreshBonesMeta(); } }} className="w-full accent-[#a78bfa]" /></label>
+                          <input type="range" min="-3.14" max="3.14" step="0.02" value={v} onChange={(e) => { if (bone) { bone.rotation[ax] = +e.target.value; refreshBonesMeta(); setSaveStatus('unsaved'); } }} className="w-full accent-[#a78bfa]" /></label>
                       );
                     })}
                   </div>

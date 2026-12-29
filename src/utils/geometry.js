@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { clamp } from '../data/constants.js';
+import { HARD_TRI_CAP, clamp } from '../data/constants.js';
 
 // ============================================================================
 
@@ -104,19 +104,24 @@ export function subdivideGeometry1x(geo, smoothFactor = 0.0) {
   const sw = hasSkin ? src.attributes.skinWeight.array : null;
 
   const oPos = [], oUV = [], oCol = [], oSI = [], oSW = [];
-  const pushVert = (arr, itemSize, aIdx, bIdx, wA, wB) => {
-    for (let k = 0; k < itemSize; k++) arr.push(arr === oPos ? 0 : 0);
-  };
   const emitInterp = (iA, iB) => {
     for (let k = 0; k < 3; k++) oPos.push((pos[iA * 3 + k] + pos[iB * 3 + k]) * 0.5);
     if (hasUV) for (let k = 0; k < 2; k++) oUV.push((uv[iA * 2 + k] + uv[iB * 2 + k]) * 0.5);
     if (hasCol) for (let k = 0; k < 3; k++) oCol.push((col[iA * 3 + k] + col[iB * 3 + k]) * 0.5);
     if (hasSkin) {
-      for (let k = 0; k < 4; k++) oSI.push(si[iA * 4 + k]);
-      let s = 0;
-      const tmp = [];
-      for (let k = 0; k < 4; k++) { const val = (sw[iA * 4 + k] + sw[iB * 4 + k]) * 0.5; tmp.push(val); s += val; }
-      for (let k = 0; k < 4; k++) oSW.push(s > 1e-6 ? tmp[k] / s : (k === 0 ? 1 : 0));
+      const influences = new Map();
+      for (const idx of [iA, iB]) {
+        for (let k = 0; k < 4; k++) {
+          const boneIndex = si[idx * 4 + k];
+          influences.set(boneIndex, (influences.get(boneIndex) || 0) + sw[idx * 4 + k] * 0.5);
+        }
+      }
+      const top = [...influences.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
+      const sum = top.reduce((total, [, weight]) => total + weight, 0);
+      for (let k = 0; k < 4; k++) {
+        oSI.push(top[k]?.[0] ?? 0);
+        oSW.push(sum > 1e-6 && top[k] ? top[k][1] / sum : (k === 0 ? 1 : 0));
+      }
     }
   };
   const emitOrig = (idx) => {
@@ -128,8 +133,6 @@ export function subdivideGeometry1x(geo, smoothFactor = 0.0) {
       for (let k = 0; k < 4; k++) oSW.push(sw[idx * 4 + k]);
     }
   };
-  void pushVert;
-
   for (let t = 0; t < triCount; t++) {
     const a = t * 3, b = a + 1, c = a + 2;
     // 4 child triangles
@@ -273,12 +276,13 @@ export function buildStrokeGeometry(rawPts, opts) {
 // ============================================================================
 
 export function distanceToSegmentSq(p, a, b) {
-  const ab = new THREE.Vector3().subVectors(b, a);
-  const ap = new THREE.Vector3().subVectors(p, a);
-  const lenSq = ab.lengthSq();
-  if (lenSq < 1e-8) return ap.lengthSq();
-  const t = clamp(ap.dot(ab) / lenSq, 0, 1);
-  return p.distanceToSquared(a.clone().addScaledVector(ab, t));
+  const abX = b.x - a.x, abY = b.y - a.y, abZ = b.z - a.z;
+  const apX = p.x - a.x, apY = p.y - a.y, apZ = p.z - a.z;
+  const lenSq = abX * abX + abY * abY + abZ * abZ;
+  if (lenSq < 1e-8) return apX * apX + apY * apY + apZ * apZ;
+  const t = clamp((apX * abX + apY * abY + apZ * abZ) / lenSq, 0, 1);
+  const dx = apX - abX * t, dy = apY - abY * t, dz = apZ - abZ * t;
+  return dx * dx + dy * dy + dz * dz;
 }
 
 export function generateAutoRigBones(mesh, template = 'humanoid') {
@@ -343,11 +347,13 @@ export function generateAutoRigBones(mesh, template = 'humanoid') {
 
 // Strict capsule-distance weighting with top-4 influence normalization (sum === 1.0)
 export function computeCapsuleSkinWeights(geo, meshMatrixWorld, boneList, sharpness = 2.5, sideMask = true) {
+  if (!boneList.length) throw new Error('Cannot compute skin weights without bones.');
   const pos = geo.attributes.position;
   const vCount = pos.count;
   const skinIndices = new Uint16Array(vCount * 4);
   const skinWeights = new Float32Array(vCount * 4);
   const worldPos = new THREE.Vector3();
+  const sideAxis = new THREE.Vector3().setFromMatrixColumn(meshMatrixWorld, 0).normalize();
 
   const segments = boneList.map((b) => {
     const start = new THREE.Vector3();
@@ -355,31 +361,52 @@ export function computeCapsuleSkinWeights(geo, meshMatrixWorld, boneList, sharpn
     const childBone = b.children.find((c) => c.isBone);
     const end = childBone ? new THREE.Vector3() : start.clone().add(new THREE.Vector3(0, 0.2, 0));
     if (childBone) childBone.getWorldPosition(end);
-    return { start, end, isLeft: b.name.startsWith('L_') || b.name.startsWith('FL_') || b.name.startsWith('BL_'), isRight: b.name.startsWith('R_') || b.name.startsWith('FR_') || b.name.startsWith('BR_') };
+    return { start, end, side: b.name.startsWith('L_') || b.name.startsWith('FL_') || b.name.startsWith('BL_') ? 1 : b.name.startsWith('R_') || b.name.startsWith('FR_') || b.name.startsWith('BR_') ? -1 : 0 };
   });
+  const leftBones = segments.filter((segment) => segment.side === 1);
+  const rightBones = segments.filter((segment) => segment.side === -1);
+  const sideCenter = leftBones.length && rightBones.length
+    ? (leftBones.reduce((sum, segment) => sum + segment.start.dot(sideAxis), 0) / leftBones.length
+      + rightBones.reduce((sum, segment) => sum + segment.start.dot(sideAxis), 0) / rightBones.length) * 0.5
+    : new THREE.Vector3().setFromMatrixPosition(meshMatrixWorld).dot(sideAxis);
+  const topIndices = [-1, -1, -1, -1];
+  const topWeights = [0, 0, 0, 0];
 
   for (let i = 0; i < vCount; i++) {
     worldPos.set(pos.getX(i), pos.getY(i), pos.getZ(i)).applyMatrix4(meshMatrixWorld);
-    const weights = segments.map((seg, idx) => {
+    const side = sideMask ? worldPos.dot(sideAxis) - sideCenter : 0;
+    topIndices.fill(-1);
+    topWeights.fill(0);
+    for (let idx = 0; idx < segments.length; idx++) {
+      const seg = segments[idx];
       let d2 = Math.max(1e-5, distanceToSegmentSq(worldPos, seg.start, seg.end));
       if (sideMask) {
-        if (seg.isLeft && worldPos.x < -0.05) d2 *= 16.0;
-        if (seg.isRight && worldPos.x > 0.05) d2 *= 16.0;
+        if (seg.side === 1 && side < -0.05) d2 *= 16.0;
+        if (seg.side === -1 && side > 0.05) d2 *= 16.0;
       }
-      return { idx, w: 1.0 / Math.pow(d2, sharpness * 0.5) };
-    });
-    weights.sort((a, b) => b.w - a.w);
-    const top = weights.slice(0, Math.min(4, weights.length));
+      const weight = 1.0 / Math.pow(d2, sharpness * 0.5);
+      for (let k = 0; k < 4; k++) {
+        if (weight > topWeights[k]) {
+          for (let j = 3; j > k; j--) {
+            topWeights[j] = topWeights[j - 1];
+            topIndices[j] = topIndices[j - 1];
+          }
+          topWeights[k] = weight;
+          topIndices[k] = idx;
+          break;
+        }
+      }
+    }
     let sum = 0;
-    for (const t of top) sum += t.w;
+    for (let k = 0; k < 4; k++) sum += topWeights[k];
     if (sum < 1e-6) {
-      skinIndices[i * 4] = weights[0].idx;
+      skinIndices[i * 4] = 0;
       skinWeights[i * 4] = 1.0;
     } else {
       for (let k = 0; k < 4; k++) {
-        if (k < top.length) {
-          skinIndices[i * 4 + k] = top[k].idx;
-          skinWeights[i * 4 + k] = top[k].w / sum;
+        if (topIndices[k] >= 0) {
+          skinIndices[i * 4 + k] = topIndices[k];
+          skinWeights[i * 4 + k] = topWeights[k] / sum;
         } else {
           skinIndices[i * 4 + k] = 0;
           skinWeights[i * 4 + k] = 0;
@@ -389,4 +416,17 @@ export function computeCapsuleSkinWeights(geo, meshMatrixWorld, boneList, sharpn
   }
   geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndices, 4));
   geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));
+}
+
+export function repairMissingSkinWeights(mesh, sharpness = 2.5, sideMask = true) {
+  if (!mesh?.isSkinnedMesh || !mesh.skeleton?.bones?.length || !mesh.geometry?.attributes?.position) return false;
+  if (mesh.geometry.attributes.skinIndex && mesh.geometry.attributes.skinWeight) return false;
+  if (mesh.geometry.type !== 'BufferGeometry') {
+    const geometry = new THREE.BufferGeometry().copy(mesh.geometry);
+    mesh.geometry.dispose();
+    mesh.geometry = geometry;
+  }
+  mesh.updateWorldMatrix(true, false);
+  computeCapsuleSkinWeights(mesh.geometry, mesh.matrixWorld, mesh.skeleton.bones, sharpness, sideMask);
+  return true;
 }
