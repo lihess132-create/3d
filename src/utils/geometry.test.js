@@ -5,10 +5,10 @@ import { computeCapsuleSkinWeights, getTriCount, repairMissingSkinWeights, subdi
 
 test('subdivision respects the triangle safety cap', () => {
   const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(50001 * 9), 3));
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(100001 * 9), 3));
 
   assert.equal(subdivideGeometry1x(geometry), null);
-  assert.equal(getTriCount(geometry), 50001);
+  assert.equal(getTriCount(geometry), 100001);
   geometry.dispose();
 });
 

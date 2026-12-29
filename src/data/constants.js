@@ -121,6 +121,17 @@ export const I18N = {
     legacyMode: 'وضع الأجهزة القديمة (دقة متوازنة)',
     stylusOnly: 'القلم فقط (منع لمسة الكف)',
     showGrid: 'إظهار الشبكة الأرضية',
+    gridDensity: 'كثافة الشبكة',
+    gridHigh: 'عالية',
+    gridUltra: 'فائقة',
+    bonesVisible: 'إظهار العظام',
+    falloff: 'تدرج الفرشاة',
+    falloffSmooth: 'ناعم',
+    falloffLinear: 'خطي',
+    falloffSharp: 'حاد',
+    falloffDome: 'قبة',
+    triangleTarget: 'هدف المثلثات للمجسم المحدد',
+    increaseDensity: 'رفع كثافة المجسم',
     showAxes: 'إظهار المحاور',
     shadows: 'الظلال',
     autoNormalize: 'توسيط وتحجيم الملفات المستوردة تلقائياً',
@@ -260,6 +271,17 @@ export const I18N = {
     legacyMode: 'Legacy Device Mode',
     stylusOnly: 'Stylus-Only (Palm Rejection)',
     showGrid: 'Show Grid',
+    gridDensity: 'Grid Density',
+    gridHigh: 'High',
+    gridUltra: 'Ultra',
+    bonesVisible: 'Show Bones',
+    falloff: 'Brush Falloff',
+    falloffSmooth: 'Smooth',
+    falloffLinear: 'Linear',
+    falloffSharp: 'Sharp',
+    falloffDome: 'Dome',
+    triangleTarget: 'Triangle target for selected mesh',
+    increaseDensity: 'Increase Mesh Density',
     showAxes: 'Show World Axes',
     shadows: 'Shadows',
     autoNormalize: 'Auto-center & scale imports',
@@ -281,8 +303,8 @@ export const I18N = {
   },
 };
 
-export const HARD_TRI_CAP = 200000;
-export const SOFT_TRI_WARN = 120000;
+export const HARD_TRI_CAP = 400000;
+export const SOFT_TRI_WARN = 300000;
 
 // ============================================================================
 // 2. COLOR & MATH HELPERS

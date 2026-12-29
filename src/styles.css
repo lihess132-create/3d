@@ -14,3 +14,42 @@ body {
   overflow: hidden;
   background: #0d0f14;
 }
+
+@media (pointer: coarse) {
+  button,
+  input,
+  select {
+    touch-action: manipulation;
+  }
+
+  /* Keep the iPad controls usable in both portrait and landscape orientations. */
+  aside[dir="ltr"] {
+    bottom: 5.5rem;
+  }
+}
+
+@media (max-width: 900px) {
+  header {
+    min-height: 3.25rem;
+  }
+
+  header button {
+    min-height: 32px;
+  }
+
+  footer {
+    max-width: calc(100vw - 8rem);
+  }
+}
+
+@media (orientation: portrait) and (max-width: 900px) {
+  /* Leave the bottom controls exposed instead of hiding them behind the footer. */
+  footer {
+    bottom: 0.25rem;
+  }
+
+  aside.absolute.right-3,
+  aside.absolute.left-3 {
+    max-height: calc(100vh - 12rem);
+  }
+}

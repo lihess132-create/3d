@@ -33,6 +33,8 @@ function AetherFormStudio() {
     legacyMode: false,
     stylusOnly: false,
     showGrid: true,
+    gridDensity: 32,
+    showBones: true,
     showAxes: true,
     shadows: true,
     autoNormalize: true,
@@ -82,6 +84,7 @@ function AetherFormStudio() {
   // Sculpt parameters
   const [sculptMode, setSculptMode] = useState('add'); // add | carve | erase | smooth | flatten | crease | inflate | grab | paint
   const [sculptOpts, setSculptOpts] = useState({ radius: 0.45, strength: 0.08, falloff: 'smooth' });
+  const [triangleTarget, setTriangleTarget] = useState(100000);
 
   // Topology overlays
   const [topoOpts, setTopoOpts] = useState({ wire: false, cage: false, autoTris: false, opacity: 0.35, smoothFactor: 0.25 });
@@ -651,6 +654,10 @@ function AetherFormStudio() {
       } else if (tMode === 'sculpt') {
         const target = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
         if (!target || !target.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
+        if (target.isSkinnedMesh) {
+          toast(isRTL ? t.restPoseWarn : 'Rigged mesh detected. Reset the pose before topology or sculpt edits.', 'warning');
+          handleResetPose();
+        }
         controls.enabled = false;
         eng.isSculpting = true;
         eng.sculptHash = buildWeldedVertexHash(target.geometry);
@@ -884,7 +891,50 @@ function AetherFormStudio() {
     if (eng.axes) eng.axes.visible = settings.showAxes;
     if (eng.keyLight) eng.keyLight.castShadow = settings.shadows;
     if (eng.renderer) eng.renderer.setPixelRatio(settings.legacyMode ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    if (eng.scene && eng.grid) {
+      const desired = clamp(settings.gridDensity || 32, 16, 100);
+      if (eng.grid.geometry.parameters?.divisions !== desired) {
+        eng.scene.remove(eng.grid);
+        eng.grid.geometry.dispose();
+        eng.grid.material.dispose();
+        const nextGrid = new THREE.GridHelper(16, desired, 0x2c3648, 0x1a202c);
+        nextGrid.visible = settings.showGrid;
+        eng.scene.add(nextGrid);
+        eng.grid = nextGrid;
+      }
+    }
   }, [settings]);
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    eng.bonesMap.forEach((bone, id) => {
+      const marker = eng.boneGizmos.get(id);
+      if (marker) marker.visible = settings.showBones;
+    });
+    if (eng.skeletonHelper) eng.skeletonHelper.visible = settings.showBones;
+  }, [settings.showBones]);
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
+    if (!mesh) return;
+    mesh.traverse((child) => {
+      if (!child.isMesh) return;
+      const materials = Array.isArray(child.material) ? child.material : [child.material];
+      materials.forEach((mat) => {
+        if (!mat) return;
+        mat.color?.set(activeColor);
+        if ('metalness' in mat) mat.metalness = metalness;
+        if ('roughness' in mat) mat.roughness = roughness;
+        if ('emissiveIntensity' in mat) mat.emissiveIntensity = emissiveInt;
+        if ('opacity' in mat) {
+          mat.opacity = opacity;
+          mat.transparent = opacity < 1;
+        }
+        mat.needsUpdate = true;
+      });
+    });
+  }, [activeColor, metalness, roughness, emissiveInt, opacity, selectedId]);
 
   useEffect(() => {
     const eng = engineRef.current;
@@ -949,6 +999,30 @@ function AetherFormStudio() {
     mesh.geometry.dispose();
     mesh.geometry = g;
     refreshSceneMeta(); refreshOverlays();
+  };
+
+  const handleIncreaseDensityToTarget = () => {
+    const eng = engineRef.current;
+    const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
+    if (!mesh?.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
+    const target = clamp(Math.round(triangleTarget), 1000, HARD_TRI_CAP);
+    let g = mesh.geometry;
+    let iterations = 0;
+    while (getTriCount(g) < target && iterations < 8) {
+      const next = subdivideGeometry1x(g, topoOpts.smoothFactor);
+      if (!next) break;
+      g.dispose();
+      g = next;
+      iterations++;
+    }
+    if (g !== mesh.geometry) {
+      mesh.geometry = g;
+      refreshSceneMeta();
+      refreshOverlays();
+      toast(isRTL ? `تم رفع الكثافة إلى ${getTriCount(g).toLocaleString()} مثلث تقريباً` : `Mesh density increased to ${getTriCount(g).toLocaleString()} triangles`, 'success');
+    } else {
+      toast(isRTL ? 'المجسم وصلت للكثافة المطلوبة أو الحد الآمن' : 'Mesh already reached the target or safety limit', 'info');
+    }
   };
 
   const handleAutoRigAndBind = (bindImmediately = true) => {
@@ -1128,6 +1202,23 @@ function AetherFormStudio() {
               gltf.scene = normalizedRoot;
             }
             const importedRoot = gltf.scene;
+            importedRoot.traverse((child) => {
+              if (!child.isMesh) return;
+              child.castShadow = true;
+              child.receiveShadow = true;
+              const materials = Array.isArray(child.material) ? child.material : [child.material];
+              materials.forEach((mat) => {
+                if (!mat) return;
+                mat.side = mat.side ?? THREE.DoubleSide;
+                mat.needsUpdate = true;
+                if (mat.map) {
+                  mat.map.colorSpace = THREE.SRGBColorSpace;
+                  mat.map.needsUpdate = true;
+                }
+              });
+              if (!child.material) child.material = new THREE.MeshStandardMaterial({ color: activeColor, roughness, metalness });
+              if (child.geometry?.attributes?.position) child.geometry.computeBoundingSphere();
+            });
             const id = uid('imp');
             importedRoot.userData = { id, name: file.name, kind: 'imported' };
             importedRoot.traverse((c) => {
@@ -1141,6 +1232,15 @@ function AetherFormStudio() {
         } else if (ext === 'obj') {
           const { OBJLoader } = await import('three/examples/jsm/loaders/OBJLoader.js');
           const obj = new OBJLoader().parse(await file.text());
+          obj.traverse((child) => {
+            if (!child.isMesh) return;
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            if (!child.material || mats.every((mat) => !mat)) {
+              child.material = new THREE.MeshStandardMaterial({ color: activeColor, roughness, metalness, side: THREE.DoubleSide });
+            }
+            child.castShadow = true;
+            child.receiveShadow = true;
+          });
           const id = uid('imp');
           obj.userData = { id, name: file.name, kind: 'imported' };
           eng.scene.add(obj); eng.objectsMap.set(id, obj);
@@ -1149,7 +1249,7 @@ function AetherFormStudio() {
           const { STLLoader } = await import('three/examples/jsm/loaders/STLLoader.js');
           const geo = new STLLoader().parse(await file.arrayBuffer());
           geo.computeVertexNormals();
-          const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: activeColor, roughness: 0.5 }));
+          const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: activeColor, roughness: 0.5, metalness: 0, side: THREE.DoubleSide }));
           const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported' };
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
@@ -1157,7 +1257,14 @@ function AetherFormStudio() {
           const { PLYLoader } = await import('three/examples/jsm/loaders/PLYLoader.js');
           const geo = new PLYLoader().parse(await file.arrayBuffer());
           geo.computeVertexNormals();
-          const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: '#fff', vertexColors: !!geo.attributes.color }));
+          const hasVertexColor = !!geo.attributes.color;
+          const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+            color: hasVertexColor ? '#ffffff' : activeColor,
+            vertexColors: hasVertexColor,
+            roughness,
+            metalness,
+            side: THREE.DoubleSide,
+          }));
           const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported' };
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
@@ -1471,12 +1578,19 @@ function AetherFormStudio() {
                     { id: 'add', l: t.sculptAdd }, { id: 'carve', l: t.sculptCarve },
                     { id: 'erase', l: t.sculptErase }, { id: 'smooth', l: t.sculptSmooth },
                     { id: 'flatten', l: t.sculptFlatten }, { id: 'paint', l: t.sculptPaint },
+                    { id: 'crease', l: t.sculptCrease }, { id: 'inflate', l: t.sculptInflate },
+                    { id: 'grab', l: t.sculptGrab },
                   ].map((sm) => (
                     <button key={sm.id} onClick={() => { setSculptMode(sm.id); setTool('sculpt'); }} className={`py-2 rounded border text-[11px] font-semibold ${sculptMode === sm.id ? 'border-[#22d3ee] bg-[#22d3ee]/15 text-[#22d3ee]' : 'border-[#283044] bg-[#0d0f14]'}`}>{sm.l}</button>
                   ))}
                 </div>
                 <label className="block space-y-1"><div className="flex justify-between"><span>{t.radius}</span><span>{sculptOpts.radius.toFixed(2)}</span></div><input type="range" min="0.08" max="1.6" step="0.02" value={sculptOpts.radius} onChange={(e) => setSculptOpts((o) => ({ ...o, radius: +e.target.value }))} className="w-full accent-[#22d3ee]" /></label>
                 <label className="block space-y-1"><div className="flex justify-between"><span>{t.strength}</span><span>{sculptOpts.strength.toFixed(3)}</span></div><input type="range" min="0.01" max="0.25" step="0.005" value={sculptOpts.strength} onChange={(e) => setSculptOpts((o) => ({ ...o, strength: +e.target.value }))} className="w-full accent-[#22d3ee]" /></label>
+                <div className="grid grid-cols-2 gap-1">
+                  {[['smooth', t.falloffSmooth], ['linear', t.falloffLinear], ['sharp', t.falloffSharp], ['dome', t.falloffDome]].map(([id, label]) => (
+                    <button key={id} onClick={() => setSculptOpts((o) => ({ ...o, falloff: id }))} className={`py-1.5 rounded border text-[10px] ${sculptOpts.falloff === id ? 'border-[#22d3ee] bg-[#22d3ee]/15 text-[#22d3ee]' : 'border-[#283044] bg-[#0d0f14]'}`}>{label}</button>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -1494,6 +1608,11 @@ function AetherFormStudio() {
                   <div className="text-[11px] font-bold text-slate-300">{t.topoOps}</div>
                   <button onClick={() => handleSubdivideSelected(false)} className="w-full py-2 rounded border border-[#4f8cff]/40 bg-[#4f8cff]/15 text-[#4f8cff] font-semibold">{t.subdivNormal}</button>
                   <button onClick={() => handleSubdivideSelected(true)} className="w-full py-2 rounded border border-[#22d3ee]/40 bg-[#22d3ee]/15 text-[#22d3ee] font-semibold">{t.subdivDeep}</button>
+                  <label className="block space-y-1">
+                    <div className="flex justify-between"><span>{t.triangleTarget}</span><span>{triangleTarget.toLocaleString()}</span></div>
+                    <input type="range" min="10000" max="400000" step="10000" value={triangleTarget} onChange={(e) => setTriangleTarget(+e.target.value)} className="w-full accent-[#22d3ee]" />
+                  </label>
+                  <button onClick={handleIncreaseDensityToTarget} className="w-full py-2 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 font-semibold">{t.increaseDensity}</button>
                 </div>
               </div>
             )}
@@ -1502,6 +1621,9 @@ function AetherFormStudio() {
             {rightTab === 'bones' && (
               <div className="space-y-3">
                 <div className="text-[11px] font-bold text-[#a78bfa]">{t.autoRigTitle}</div>
+                <button onClick={() => setSettings((s) => ({ ...s, showBones: !s.showBones }))} className={`w-full py-1.5 rounded border text-[11px] ${settings.showBones ? 'border-[#a78bfa] bg-[#a78bfa]/15 text-[#a78bfa]' : 'border-[#283044] bg-[#0d0f14] text-slate-400'}`}>
+                  {settings.showBones ? (isRTL ? 'إخفاء العظام' : 'Hide Bones') : (isRTL ? 'إظهار العظام' : 'Show Bones')}
+                </button>
                 <select value={rigTemplate} onChange={(e) => setRigTemplate(e.target.value)} className="w-full p-2 rounded border border-[#283044] bg-[#0d0f14] text-xs">
                   <option value="humanoid">{t.templateHumanoid}</option>
                   <option value="quadruped">{t.templateQuad}</option>
@@ -1553,6 +1675,12 @@ function AetherFormStudio() {
                 </div>
                 <div className="flex flex-wrap gap-1">{recentColors.map((c) => <button key={c} onClick={() => setActiveColor(c)} className="w-6 h-6 rounded border border-white/20" style={{ backgroundColor: c }} />)}</div>
                 <div className="grid grid-cols-3 gap-1">{MATERIAL_PRESETS.map((mp) => <button key={mp.id} onClick={() => { setActiveColor(mp.color); setRoughness(mp.rough); setMetalness(mp.metal); }} className="py-1 rounded border border-[#283044] bg-[#0d0f14] text-[10px]">{isRTL ? mp.nameAr : mp.nameEn}</button>)}</div>
+                <div className="pt-2 border-t border-[#283044] space-y-2">
+                  <label className="block space-y-1"><div className="flex justify-between"><span>{t.metalness}</span><span>{Math.round(metalness * 100)}%</span></div><input type="range" min="0" max="1" step="0.01" value={metalness} onChange={(e) => setMetalness(+e.target.value)} className="w-full accent-[#4f8cff]" /></label>
+                  <label className="block space-y-1"><div className="flex justify-between"><span>{t.roughness}</span><span>{Math.round(roughness * 100)}%</span></div><input type="range" min="0" max="1" step="0.01" value={roughness} onChange={(e) => setRoughness(+e.target.value)} className="w-full accent-[#4f8cff]" /></label>
+                  <label className="block space-y-1"><div className="flex justify-between"><span>{t.emissive}</span><span>{emissiveInt.toFixed(1)}</span></div><input type="range" min="0" max="2" step="0.1" value={emissiveInt} onChange={(e) => setEmissiveInt(+e.target.value)} className="w-full accent-[#4f8cff]" /></label>
+                  <label className="block space-y-1"><div className="flex justify-between"><span>{t.opacity}</span><span>{Math.round(opacity * 100)}%</span></div><input type="range" min="0.05" max="1" step="0.01" value={opacity} onChange={(e) => setOpacity(+e.target.value)} className="w-full accent-[#4f8cff]" /></label>
+                </div>
               </div>
             )}
 
@@ -1603,6 +1731,13 @@ function AetherFormStudio() {
             <label className="flex justify-between"><span>{t.stylusOnly}</span><input type="checkbox" checked={settings.stylusOnly} onChange={(e) => setSettings((s) => ({ ...s, stylusOnly: e.target.checked }))} /></label>
             <label className="flex justify-between"><span>{t.legacyMode}</span><input type="checkbox" checked={settings.legacyMode} onChange={(e) => setSettings((s) => ({ ...s, legacyMode: e.target.checked }))} /></label>
             <label className="flex justify-between"><span>{t.showGrid}</span><input type="checkbox" checked={settings.showGrid} onChange={(e) => setSettings((s) => ({ ...s, showGrid: e.target.checked }))} /></label>
+            <label className="flex justify-between items-center"><span>{t.gridDensity}</span><select value={settings.gridDensity} onChange={(e) => setSettings((s) => ({ ...s, gridDensity: +e.target.value }))} className="px-2 py-1 rounded border border-[#283044] bg-[#0d0f14]">
+              <option value="16">16</option>
+              <option value="32">32</option>
+              <option value="64">{isRTL ? '64 - عالية' : '64 - High'}</option>
+              <option value="100">{isRTL ? '100 - فائقة' : '100 - Ultra'}</option>
+            </select></label>
+            <label className="flex justify-between"><span>{t.bonesVisible}</span><input type="checkbox" checked={settings.showBones} onChange={(e) => setSettings((s) => ({ ...s, showBones: e.target.checked }))} /></label>
             <label className="flex justify-between"><span>{t.shadows}</span><input type="checkbox" checked={settings.shadows} onChange={(e) => setSettings((s) => ({ ...s, shadows: e.target.checked }))} /></label>
             <div className="pt-2 border-t border-[#283044]">
               <div className="text-[11px] font-bold mb-1">{t.diagnostics}</div>
