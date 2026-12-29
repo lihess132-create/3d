@@ -1,0 +1,1433 @@
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
+import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
+import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
+import {
+  PenTool, MousePointer2, Move, Rotate3d, Maximize2, Waves, Eraser,
+  Layers, Sliders, Palette, Sparkles, Grid3x3, Eye, EyeOff, Trash2,
+  Plus, Undo2, Redo2, Download, Upload, Save, X, ChevronLeft, ChevronRight,
+  Box, Sun, Check, RefreshCw, Gamepad2, Settings, Bone, Triangle, Pipette,
+  Globe, AlertTriangle, Play, Pause, Hammer, PaintBucket, Scissors, Wand2,
+  FlipHorizontal2, ShieldAlert, FileJson, Camera
+} from 'lucide-react';
+import {
+  CROSS_SECTIONS, ENV_PRESETS, HARD_TRI_CAP, I18N, MATERIAL_PRESETS,
+  PALETTES, SOFT_TRI_WARN, clamp, hexToRgb, hsvToRgb, rgbToHex, rgbToHsv, uid,
+} from './data/constants.js';
+import {
+  applyGentleLaplacian, buildStrokeGeometry, buildWeldedVertexHash,
+  computeCapsuleSkinWeights, disposeMeshResources, ensureNonIndexed,
+  evalFalloff, generateAutoRigBones, getTriCount, safeDeleteTriangles,
+  subdivideGeometry1x,
+} from './utils/geometry.js';
+import { dbSave } from './utils/storage.js';
+import StudioErrorBoundary from './components/StudioErrorBoundary.jsx';
+
+// ============================================================================
+
+function AetherFormStudio() {
+  const [lang, setLang] = useState(() => localStorage.getItem('af3_lang') || 'ar');
+  const t = I18N[lang] || I18N.ar;
+  const isRTL = lang === 'ar';
+
+  const [settings, setSettings] = useState({
+    legacyMode: false,
+    stylusOnly: false,
+    showGrid: true,
+    showAxes: true,
+    shadows: true,
+    autoNormalize: true,
+  });
+
+  useEffect(() => {
+    localStorage.setItem('af3_lang', lang);
+    document.documentElement.dir = isRTL ? 'rtl' : 'ltr';
+    document.documentElement.lang = lang;
+  }, [lang, isRTL]);
+
+  // Empty viewport state
+  const [hasInteracted, setHasInteracted] = useState(false);
+  const [saveStatus, setSaveStatus] = useState('saved');
+  const [webglLost, setWebglLost] = useState(false);
+  const [toasts, setToasts] = useState([]);
+  const [diagnostics, setDiagnostics] = useState([]);
+
+  // Panels & Modals
+  const [rightOpen, setRightOpen] = useState(true);
+  const [rightTab, setRightTab] = useState('tool'); // tool | sculpt | topo | bones | color | scene | render
+  const [showShapeMenu, setShowShapeMenu] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showExport, setShowExport] = useState(false);
+  const [showJoystick, setShowJoystick] = useState(true);
+  const [joystickMode, setJoystickMode] = useState('rotate');
+  const [transparentPng, setTransparentPng] = useState(false);
+
+  // Tools
+  const [tool, setTool] = useState('draw'); // draw | sculpt | select | mesh | bone | pose | weight | eyedropper | erase
+  const [planeMode, setPlaneMode] = useState('camera'); // camera | surface | xz | xy | yz
+  const [mirror, setMirror] = useState({ x: true, y: false, z: false, offset: 0, showPlane: false });
+  const [envPreset, setEnvPreset] = useState('studio');
+  const [isOrtho, setIsOrtho] = useState(false);
+
+  // Draw-to-3D parameters
+  const [drawOpts, setDrawOpts] = useState({
+    crossSection: 'round',
+    radius: 0.065,
+    depth: 1.0,
+    taperStart: 0.2,
+    taperEnd: 0.25,
+    stabilization: 0.35,
+    subdivisions: 8,
+  });
+
+  // Sculpt parameters
+  const [sculptMode, setSculptMode] = useState('add'); // add | carve | erase | smooth | flatten | crease | inflate | grab | paint
+  const [sculptOpts, setSculptOpts] = useState({ radius: 0.45, strength: 0.08, falloff: 'smooth' });
+
+  // Topology overlays
+  const [topoOpts, setTopoOpts] = useState({ wire: false, cage: false, autoTris: false, opacity: 0.35, smoothFactor: 0.25 });
+
+  // Auto-rig & Pose & Keyframes
+  const [rigTemplate, setRigTemplate] = useState('humanoid');
+  const [weightSharpness, setWeightSharpness] = useState(2.5);
+  const [sideMask, setSideMask] = useState(true);
+  const [bonesMeta, setBonesMeta] = useState([]);
+  const [selectedBoneId, setSelectedBoneId] = useState(null);
+  const [mirrorPose, setMirrorPose] = useState(true);
+  const [keyframes, setKeyframes] = useState([]);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [animDuration, setAnimDuration] = useState(2.0);
+  const [weightHeatmap, setWeightHeatmap] = useState(false);
+
+  // Color & PBR
+  const [activeColor, setActiveColor] = useState('#4f8cff');
+  const [metalness, setMetalness] = useState(0.1);
+  const [roughness, setRoughness] = useState(0.45);
+  const [emissiveInt, setEmissiveInt] = useState(0);
+  const [opacity, setOpacity] = useState(1);
+  const [recentColors, setRecentColors] = useState(['#4f8cff', '#22d3ee', '#e11d48', '#f59e0b', '#10b981', '#e6b89c']);
+
+  // Scene meta & Selection & Telemetry
+  const [objectsMeta, setObjectsMeta] = useState([]);
+  const [selectedId, setSelectedId] = useState(null);
+  const [selectedFaces, setSelectedFaces] = useState([]);
+  const [telemetry, setTelemetry] = useState({ fps: 60, tris: 0, verts: 0, calls: 0 });
+  const [historyInfo, setHistoryInfo] = useState({ canUndo: false, canRedo: false });
+
+  // Refs strictly outside React render loop
+  const mountRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const svCanvasRef = useRef(null);
+  const engineRef = useRef({
+    renderer: null, scene: null, perspCam: null, orthoCam: null, activeCam: null,
+    controls: null, envRT: null, keyLight: null, fillLight: null,
+    grid: null, axes: null, mirrorPlane: null, brushRing: null, mirrorRing: null,
+    wireOverlay: null, cageOverlay: null, triHighlight: null,
+    skeletonHelper: null, bonesGroup: new THREE.Group(),
+    bonesMap: new Map(), boneGizmos: new Map(), rootBones: [],
+    objectsMap: new Map(), previewGroup: new THREE.Group(),
+    activePointers: new Map(),
+    isDrawing: false, isSculpting: false,
+    currentPts: [], stabPos: null,
+    sculptHash: null, sculptTarget: null, sculptStartPos: null, sculptGrabOrigin: null, sculptGrabPlane: null,
+    undoStack: [], redoStack: [],
+    playTime: 0,
+    // synced refs
+    toolRef: 'draw', planeModeRef: 'camera', mirrorRef: { x: true, y: false, z: false, offset: 0, showPlane: false },
+    drawOptsRef: drawOpts, sculptModeRef: sculptMode, sculptOptsRef: sculptOpts,
+    colorRef: '#4f8cff', metalRef: 0.1, roughRef: 0.45, emisRef: 0, opacRef: 1,
+    selectedIdRef: null, selectedBoneIdRef: null, settingsRef: settings,
+    isPlayingRef: false, keyframesRef: [], animDurationRef: 2.0,
+  });
+
+  useEffect(() => { engineRef.current.toolRef = tool; }, [tool]);
+  useEffect(() => { engineRef.current.planeModeRef = planeMode; }, [planeMode]);
+  useEffect(() => { engineRef.current.mirrorRef = mirror; }, [mirror]);
+  useEffect(() => { engineRef.current.drawOptsRef = drawOpts; }, [drawOpts]);
+  useEffect(() => { engineRef.current.sculptModeRef = sculptMode; }, [sculptMode]);
+  useEffect(() => { engineRef.current.sculptOptsRef = sculptOpts; }, [sculptOpts]);
+  useEffect(() => { engineRef.current.colorRef = activeColor; }, [activeColor]);
+  useEffect(() => { engineRef.current.metalRef = metalness; }, [metalness]);
+  useEffect(() => { engineRef.current.roughRef = roughness; }, [roughness]);
+  useEffect(() => { engineRef.current.emisRef = emissiveInt; }, [emissiveInt]);
+  useEffect(() => { engineRef.current.opacRef = opacity; }, [opacity]);
+  useEffect(() => { engineRef.current.selectedIdRef = selectedId; }, [selectedId]);
+  useEffect(() => { engineRef.current.selectedBoneIdRef = selectedBoneId; }, [selectedBoneId]);
+  useEffect(() => { engineRef.current.settingsRef = settings; }, [settings]);
+  useEffect(() => { engineRef.current.isPlayingRef = isPlaying; }, [isPlaying]);
+  useEffect(() => { engineRef.current.keyframesRef = keyframes; }, [keyframes]);
+  useEffect(() => { engineRef.current.animDurationRef = animDuration; }, [animDuration]);
+
+  const logError = useCallback((msg) => {
+    setDiagnostics((d) => [{ id: uid('err'), time: new Date().toLocaleTimeString(), msg }, ...d.slice(0, 19)]);
+  }, []);
+
+  const toast = useCallback((msg, type = 'info') => {
+    if (type === 'error') logError(msg);
+    const id = uid('tst');
+    setToasts((p) => [...p.slice(-3), { id, msg, type }]);
+    setTimeout(() => setToasts((p) => p.filter((x) => x.id !== id)), 3500);
+  }, [logError]);
+
+  const pushColorHistory = useCallback((hex) => {
+    setRecentColors((p) => [hex.toLowerCase(), ...p.filter((c) => c.toLowerCase() !== hex.toLowerCase())].slice(0, 10));
+  }, []);
+
+  const refreshSceneMeta = useCallback(() => {
+    const eng = engineRef.current;
+    const list = [];
+    let tris = 0, verts = 0;
+    eng.objectsMap.forEach((obj, id) => {
+      let ot = 0, ov = 0;
+      obj.traverse((c) => {
+        if (c.isMesh && c.geometry) {
+          ot += getTriCount(c.geometry);
+          ov += c.geometry.attributes.position?.count || 0;
+        }
+      });
+      tris += ot; verts += ov;
+      list.push({ id, name: obj.userData.name || id, kind: obj.userData.kind || 'primitive', visible: obj.visible, isSkinned: !!obj.isSkinnedMesh, tris: ot, verts: ov });
+    });
+    setObjectsMeta(list);
+    setTelemetry((p) => ({ ...p, tris, verts }));
+  }, []);
+
+  const refreshBonesMeta = useCallback(() => {
+    const arr = [];
+    engineRef.current.bonesMap.forEach((b, id) => {
+      arr.push({ id, name: b.name, rot: [b.rotation.x, b.rotation.y, b.rotation.z], isLeft: b.name.startsWith('L_'), isRight: b.name.startsWith('R_') });
+    });
+    setBonesMeta(arr);
+  }, []);
+
+  const pushHistory = useCallback((cmd) => {
+    const eng = engineRef.current;
+    eng.undoStack.push(cmd);
+    if (eng.undoStack.length > 30) eng.undoStack.shift();
+    eng.redoStack = [];
+    setHistoryInfo({ canUndo: true, canRedo: false });
+    setSaveStatus('unsaved');
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng.undoStack.length) return;
+    const cmd = eng.undoStack.pop();
+    cmd.undo();
+    eng.redoStack.push(cmd);
+    setHistoryInfo({ canUndo: eng.undoStack.length > 0, canRedo: true });
+    refreshSceneMeta();
+  }, [refreshSceneMeta]);
+
+  const handleRedo = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng.redoStack.length) return;
+    const cmd = eng.redoStack.pop();
+    cmd.redo();
+    eng.undoStack.push(cmd);
+    setHistoryInfo({ canUndo: true, canRedo: eng.redoStack.length > 0 });
+    refreshSceneMeta();
+  }, [refreshSceneMeta]);
+
+  const applyEnvPreset = useCallback((presetId) => {
+    const eng = engineRef.current;
+    if (!eng.renderer || !eng.scene) return;
+    const p = ENV_PRESETS.find((x) => x.id === presetId) || ENV_PRESETS[0];
+    eng.scene.background = new THREE.Color(p.bg);
+    const cv = document.createElement('canvas');
+    cv.width = 256; cv.height = 128;
+    const ctx = cv.getContext('2d');
+    const g = ctx.createLinearGradient(0, 0, 0, 128);
+    g.addColorStop(0, p.top); g.addColorStop(0.55, p.mid); g.addColorStop(1, p.bot);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 256, 128);
+    const tex = new THREE.CanvasTexture(cv);
+    tex.mapping = THREE.EquirectangularReflectionMapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const pmrem = new THREE.PMREMGenerator(eng.renderer);
+    const rt = pmrem.fromEquirectangular(tex);
+    if (eng.envRT) eng.envRT.dispose();
+    eng.envRT = rt;
+    eng.scene.environment = rt.texture;
+    tex.dispose(); pmrem.dispose();
+    if (eng.keyLight) { eng.keyLight.color = new THREE.Color(p.key); eng.keyLight.intensity = p.keyInt; }
+    if (eng.fillLight) eng.fillLight.intensity = p.fillInt;
+    setEnvPreset(presetId);
+  }, []);
+
+  const rebuildSkeletonHelper = useCallback(() => {
+    const eng = engineRef.current;
+    if (eng.skeletonHelper) {
+      eng.scene.remove(eng.skeletonHelper);
+      eng.skeletonHelper.dispose?.();
+      eng.skeletonHelper = null;
+    }
+    if (eng.rootBones.length > 0) {
+      const sh = new THREE.SkeletonHelper(eng.rootBones[0]);
+      sh.material.depthTest = false;
+      sh.renderOrder = 998;
+      eng.scene.add(sh);
+      eng.skeletonHelper = sh;
+    }
+  }, []);
+
+  const registerBoneVisual = useCallback((bone, boneId) => {
+    const eng = engineRef.current;
+    bone.userData.boneId = boneId;
+    eng.bonesMap.set(boneId, bone);
+    const g = new THREE.OctahedronGeometry(0.08, 0);
+    const m = new THREE.MeshBasicMaterial({ color: 0xa78bfa, transparent: true, opacity: 0.9, depthTest: false });
+    const marker = new THREE.Mesh(g, m);
+    marker.renderOrder = 999;
+    marker.userData = { kind: 'boneGizmo', boneId };
+    bone.add(marker);
+    eng.boneGizmos.set(boneId, marker);
+  }, []);
+
+  // Update visual wireframe & deep bounding cage overlays
+  const refreshOverlays = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng.scene) return;
+    if (eng.wireOverlay) { eng.scene.remove(eng.wireOverlay); eng.wireOverlay.geometry.dispose(); eng.wireOverlay.material.dispose(); eng.wireOverlay = null; }
+    if (eng.cageOverlay) { eng.scene.remove(eng.cageOverlay); disposeMeshResources(eng.cageOverlay); eng.cageOverlay = null; }
+
+    const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
+    if (!mesh || !mesh.isMesh) return;
+    if (topoOpts.wire || topoOpts.autoTris) {
+      const wg = new THREE.WireframeGeometry(mesh.geometry);
+      const wm = new THREE.LineBasicMaterial({ color: topoOpts.autoTris ? 0x22d3ee : 0xffffff, transparent: true, opacity: topoOpts.opacity });
+      const line = new THREE.LineSegments(wg, wm);
+      mesh.updateWorldMatrix(true, false);
+      line.applyMatrix4(mesh.matrixWorld);
+      eng.scene.add(line);
+      eng.wireOverlay = line;
+    }
+    if (topoOpts.cage) {
+      const box = new THREE.Box3().setFromObject(mesh);
+      const helper = new THREE.Box3Helper(box, 0x4f8cff);
+      eng.scene.add(helper);
+      eng.cageOverlay = helper;
+    }
+  }, [selectedId, topoOpts]);
+
+  useEffect(() => { refreshOverlays(); }, [refreshOverlays]);
+
+  // ============================================================================
+  // 9. INITIALIZE THREE.JS STUDIO ENGINE (DECOUPLED)
+  // ============================================================================
+
+  useEffect(() => {
+    THREE.ColorManagement.enabled = true;
+    const container = mountRef.current;
+    if (!container) return;
+    const eng = engineRef.current;
+
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !settings.legacyMode,
+        alpha: true,
+        preserveDrawingBuffer: true,
+        powerPreference: 'high-performance',
+      });
+    } catch (err) {
+      logError(`WebGL init failed: ${err.message}`);
+      setWebglLost(true);
+      return;
+    }
+
+    const w = container.clientWidth || window.innerWidth;
+    const h = container.clientHeight || window.innerHeight;
+    renderer.setPixelRatio(settings.legacyMode ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(w, h);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.shadowMap.enabled = settings.shadows;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.domElement.style.touchAction = 'none';
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    container.appendChild(renderer.domElement);
+    eng.renderer = renderer;
+
+    const onLost = (e) => { e.preventDefault(); setWebglLost(true); };
+    const onRestored = () => { setWebglLost(false); applyEnvPreset('studio'); };
+    renderer.domElement.addEventListener('webglcontextlost', onLost);
+    renderer.domElement.addEventListener('webglcontextrestored', onRestored);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#0D0F14');
+    eng.scene = scene;
+
+    const persp = new THREE.PerspectiveCamera(45, w / h, 0.05, 250);
+    persp.position.set(3.8, 2.3, 5.0);
+    const asp = w / h;
+    const ortho = new THREE.OrthographicCamera(-4 * asp, 4 * asp, 4, -4, 0.05, 250);
+    eng.perspCam = persp; eng.orthoCam = ortho; eng.activeCam = persp;
+
+    const controls = new OrbitControls(persp, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.07;
+    controls.target.set(0, 0.8, 0);
+    controls.update();
+    eng.controls = controls;
+
+    const keyLight = new THREE.DirectionalLight('#FFF7ED', 2.2);
+    keyLight.position.set(5, 7, 5);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    scene.add(keyLight);
+    eng.keyLight = keyLight;
+
+    const fillLight = new THREE.HemisphereLight('#93C5FD', '#1E293B', 0.85);
+    scene.add(fillLight);
+    eng.fillLight = fillLight;
+
+    const grid = new THREE.GridHelper(16, 16, 0x2c3648, 0x1a202c);
+    scene.add(grid); eng.grid = grid;
+
+    const axes = new THREE.AxesHelper(2.0);
+    scene.add(axes); eng.axes = axes;
+
+    const mirrorPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(6, 6),
+      new THREE.MeshBasicMaterial({ color: 0x4f8cff, transparent: true, opacity: 0.08, side: THREE.DoubleSide, depthWrite: false })
+    );
+    mirrorPlane.rotation.y = Math.PI * 0.5;
+    mirrorPlane.visible = false;
+    scene.add(mirrorPlane);
+    eng.mirrorPlane = mirrorPlane;
+
+    const makeRing = (col) => {
+      const m = new THREE.Mesh(
+        new THREE.RingGeometry(0.88, 1.0, 32),
+        new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, transparent: true, opacity: 0.85, depthTest: false })
+      );
+      m.visible = false; m.renderOrder = 999;
+      return m;
+    };
+    const brushRing = makeRing(0x22d3ee);
+    const mirrorRing = makeRing(0xf59e0b);
+    scene.add(brushRing, mirrorRing);
+    eng.brushRing = brushRing; eng.mirrorRing = mirrorRing;
+
+    scene.add(eng.previewGroup, eng.bonesGroup);
+    applyEnvPreset('studio');
+
+    const onResize = () => {
+      const nw = container.clientWidth || window.innerWidth;
+      const nh = container.clientHeight || window.innerHeight;
+      persp.aspect = nw / nh; persp.updateProjectionMatrix();
+      const na = nw / nh;
+      ortho.left = -4 * na; ortho.right = 4 * na; ortho.updateProjectionMatrix();
+      renderer.setSize(nw, nh);
+    };
+    window.addEventListener('resize', onResize);
+
+    const raycaster = new THREE.Raycaster();
+    const ndc = new THREE.Vector2();
+    const setRay = (cx, cy) => {
+      const r = renderer.domElement.getBoundingClientRect();
+      ndc.x = ((cx - r.left) / r.width) * 2 - 1;
+      ndc.y = -((cy - r.top) / r.height) * 2 + 1;
+      raycaster.setFromCamera(ndc, eng.activeCam);
+    };
+
+    const getDrawHit = (cx, cy) => {
+      setRay(cx, cy);
+      if (eng.planeModeRef === 'surface') {
+        const targets = Array.from(eng.objectsMap.values()).filter((o) => o.visible && o.userData.kind !== 'stroke');
+        const hits = raycaster.intersectObjects(targets, true);
+        if (hits.length) {
+          const n = hits[0].face ? hits[0].face.normal.clone().transformDirection(hits[0].object.matrixWorld).normalize() : new THREE.Vector3(0, 1, 0);
+          return { pt: hits[0].point.clone().addScaledVector(n, 0.015), normal: n };
+        }
+      }
+      const pl = new THREE.Plane();
+      if (eng.planeModeRef === 'xz') pl.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 0));
+      else if (eng.planeModeRef === 'xy') pl.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0, 0));
+      else if (eng.planeModeRef === 'yz') pl.setFromNormalAndCoplanarPoint(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 0));
+      else {
+        const dir = new THREE.Vector3();
+        eng.activeCam.getWorldDirection(dir);
+        pl.setFromNormalAndCoplanarPoint(dir.negate(), eng.controls.target);
+      }
+      const out = new THREE.Vector3();
+      raycaster.ray.intersectPlane(pl, out);
+      return { pt: out, normal: pl.normal.clone() };
+    };
+
+    const applySculptStep = (cx, cy) => {
+      const target = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
+      if (!target || !target.isMesh) return;
+      setRay(cx, cy);
+      const hits = raycaster.intersectObject(target, false);
+      if (!hits.length) return;
+      const worldPt = hits[0].point.clone();
+      const worldN = hits[0].face ? hits[0].face.normal.clone().transformDirection(target.matrixWorld).normalize() : new THREE.Vector3(0, 1, 0);
+
+      const mode = eng.sculptModeRef;
+      const { radius, strength, falloff } = eng.sculptOptsRef;
+
+      // Real triangle erasing
+      if (mode === 'erase') {
+        const invM = new THREE.Matrix4().copy(target.matrixWorld).invert();
+        const localPt = worldPt.clone().applyMatrix4(invM);
+        const geo = target.geometry;
+        const pos = geo.attributes.position;
+        const tc = getTriCount(geo);
+        const del = [];
+        for (let fi = 0; fi < tc; fi++) {
+          const i0 = geo.index ? geo.index.getX(fi * 3) : fi * 3;
+          const cxTri = (pos.getX(i0) + pos.getX(i0 + 1) + pos.getX(i0 + 2)) / 3;
+          const cyTri = (pos.getY(i0) + pos.getY(i0 + 1) + pos.getY(i0 + 2)) / 3;
+          const czTri = (pos.getZ(i0) + pos.getZ(i0 + 1) + pos.getZ(i0 + 2)) / 3;
+          if (localPt.distanceTo(new THREE.Vector3(cxTri, cyTri, czTri)) < radius) del.push(fi);
+        }
+        if (del.length) {
+          const next = safeDeleteTriangles(geo, del);
+          target.geometry.dispose();
+          target.geometry = next;
+          refreshSceneMeta();
+        }
+        return;
+      }
+
+      // Vertex Paint
+      if (mode === 'paint') {
+        const invM = new THREE.Matrix4().copy(target.matrixWorld).invert();
+        const localPt = worldPt.clone().applyMatrix4(invM);
+        const geo = target.geometry;
+        const pos = geo.attributes.position;
+        if (!geo.attributes.color) {
+          geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(pos.count * 3).fill(1), 3));
+          target.material.vertexColors = true;
+          target.material.needsUpdate = true;
+        }
+        const colAttr = geo.attributes.color;
+        const c = new THREE.Color(eng.colorRef);
+        for (let i = 0; i < pos.count; i++) {
+          const d = localPt.distanceTo(new THREE.Vector3(pos.getX(i), pos.getY(i), pos.getZ(i)));
+          if (d < radius) {
+            const w = evalFalloff(d, radius, falloff) * clamp(strength * 5, 0.1, 1);
+            colAttr.setXYZ(i, colAttr.getX(i) * (1 - w) + c.r * w, colAttr.getY(i) * (1 - w) + c.g * w, colAttr.getZ(i) * (1 - w) + c.b * w);
+          }
+        }
+        colAttr.needsUpdate = true;
+        return;
+      }
+
+      // Welded spatial displacement sculpting
+      const geo = target.geometry;
+      const pos = geo.attributes.position;
+      const invM = new THREE.Matrix4().copy(target.matrixWorld).invert();
+      const applyCenter = (wCenter, wNorm, isMirrored) => {
+        const lCenter = wCenter.clone().applyMatrix4(invM);
+        const lNorm = wNorm.clone().transformDirection(invM).normalize();
+        const hash = eng.sculptHash || buildWeldedVertexHash(geo);
+        const dirSign = (mode === 'carve' || mode === 'crease') ? -1 : 1;
+        void isMirrored;
+
+        if (mode === 'smooth') {
+          applyGentleLaplacian(geo, clamp(strength * 2.5, 0.05, 0.5));
+          return;
+        }
+        hash.forEach((indices) => {
+          const idx0 = indices[0];
+          const v = new THREE.Vector3(pos.getX(idx0), pos.getY(idx0), pos.getZ(idx0));
+          const d = v.distanceTo(lCenter);
+          if (d >= radius) return;
+          const w = evalFalloff(d, radius, falloff);
+          if (mode === 'flatten') {
+            const distPlane = v.clone().sub(lCenter).dot(lNorm);
+            v.addScaledVector(lNorm, -distPlane * w * 0.4);
+          } else {
+            v.addScaledVector(lNorm, dirSign * strength * w);
+          }
+          for (const idx of indices) pos.setXYZ(idx, v.x, v.y, v.z);
+        });
+      };
+
+      applyCenter(worldPt, worldN, false);
+      if (eng.mirrorRef.x) {
+        const mPt = worldPt.clone(); mPt.x = 2 * (eng.mirrorRef.offset || 0) - mPt.x;
+        const mN = worldN.clone(); mN.x = -mN.x;
+        applyCenter(mPt, mN, true);
+      }
+      pos.needsUpdate = true;
+      geo.computeVertexNormals();
+    };
+
+    const rebuildPreview = () => {
+      while (eng.previewGroup.children.length) {
+        const c = eng.previewGroup.children[0];
+        c.geometry?.dispose(); c.material?.dispose();
+        eng.previewGroup.remove(c);
+      }
+      if (eng.currentPts.length < 2) return;
+      const mat = new THREE.MeshStandardMaterial({ color: eng.colorRef, roughness: eng.roughRef, metalness: eng.metalRef, side: THREE.DoubleSide });
+      eng.previewGroup.add(new THREE.Mesh(buildStrokeGeometry(eng.currentPts, eng.drawOptsRef), mat));
+      if (eng.mirrorRef.x) {
+        const off = eng.mirrorRef.offset || 0;
+        const mPts = eng.currentPts.map((pt) => ({ ...pt, x: 2 * off - pt.x }));
+        eng.previewGroup.add(new THREE.Mesh(buildStrokeGeometry(mPts, eng.drawOptsRef), mat));
+      }
+    };
+
+    const onPointerDown = (e) => {
+      if (eng.settingsRef.stylusOnly && e.pointerType !== 'pen' && e.pointerType !== 'mouse') return;
+      eng.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (eng.activePointers.size > 1) {
+        eng.isDrawing = false; eng.isSculpting = false;
+        controls.enabled = true;
+        return;
+      }
+      if (e.button !== 0 || e.altKey) return;
+
+      const tMode = eng.toolRef;
+      if (tMode === 'draw') {
+        controls.enabled = false;
+        const hit = getDrawHit(e.clientX, e.clientY);
+        eng.isDrawing = true;
+        eng.stabPos = hit.pt.clone();
+        eng.currentPts = [{ x: hit.pt.x, y: hit.pt.y, z: hit.pt.z, p: e.pressure > 0 ? e.pressure : 0.85, nx: hit.normal.x, ny: hit.normal.y, nz: hit.normal.z }];
+        setHasInteracted(true);
+      } else if (tMode === 'sculpt') {
+        const target = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
+        if (!target || !target.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
+        controls.enabled = false;
+        eng.isSculpting = true;
+        eng.sculptHash = buildWeldedVertexHash(target.geometry);
+        eng.sculptStartPos = new Float32Array(target.geometry.attributes.position.array);
+        applySculptStep(e.clientX, e.clientY);
+      } else if (tMode === 'select' || tMode === 'pose') {
+        setRay(e.clientX, e.clientY);
+        const boneHits = raycaster.intersectObjects(Array.from(eng.boneGizmos.values()), false);
+        if (boneHits.length) {
+          setSelectedBoneId(boneHits[0].object.userData.boneId);
+          setRightTab('bones');
+          return;
+        }
+        const hits = raycaster.intersectObjects(Array.from(eng.objectsMap.values()).filter((o) => o.visible), true);
+        if (hits.length) {
+          let cur = hits[0].object;
+          while (cur.parent && !eng.objectsMap.has(cur.userData?.id)) cur = cur.parent;
+          if (cur.userData?.id) { setSelectedId(cur.userData.id); setSelectedBoneId(null); }
+        } else {
+          setSelectedId(null);
+        }
+      } else if (tMode === 'bone') {
+        const hit = getDrawHit(e.clientX, e.clientY);
+        const bid = uid('bone');
+        const nb = new THREE.Bone();
+        nb.name = `Bone_${eng.bonesMap.size + 1}`;
+        const parent = eng.selectedBoneIdRef ? eng.bonesMap.get(eng.selectedBoneIdRef) : null;
+        if (parent) {
+          const pw = new THREE.Vector3(); parent.getWorldPosition(pw);
+          nb.position.copy(hit.pt.clone().sub(pw));
+          parent.add(nb);
+        } else {
+          nb.position.copy(hit.pt);
+          eng.bonesGroup.add(nb);
+          eng.rootBones.push(nb);
+        }
+        registerBoneVisual(nb, bid);
+        rebuildSkeletonHelper();
+        setSelectedBoneId(bid);
+        refreshBonesMeta();
+        setHasInteracted(true);
+      } else if (tMode === 'eyedropper') {
+        setRay(e.clientX, e.clientY);
+        const hits = raycaster.intersectObjects(Array.from(eng.objectsMap.values()).filter((o) => o.visible), true);
+        if (hits.length && hits[0].object.material?.color) {
+          const hex = '#' + hits[0].object.material.color.getHexString();
+          setActiveColor(hex); pushColorHistory(hex); setTool('draw');
+        }
+      } else if (tMode === 'erase') {
+        setRay(e.clientX, e.clientY);
+        const hits = raycaster.intersectObjects(Array.from(eng.objectsMap.values()).filter((o) => o.visible), true);
+        if (hits.length) {
+          let cur = hits[0].object;
+          while (cur.parent && !eng.objectsMap.has(cur.userData?.id)) cur = cur.parent;
+          const id = cur.userData?.id;
+          if (id) {
+            const obj = eng.objectsMap.get(id);
+            eng.scene.remove(obj); eng.objectsMap.delete(id);
+            if (eng.selectedIdRef === id) setSelectedId(null);
+            refreshSceneMeta();
+            pushHistory({
+              undo: () => { eng.scene.add(obj); eng.objectsMap.set(id, obj); },
+              redo: () => { eng.scene.remove(obj); eng.objectsMap.delete(id); },
+            });
+          }
+        }
+      }
+    };
+
+    const onPointerMove = (e) => {
+      // Surface brush ring feedback
+      const tMode = eng.toolRef;
+      if (tMode === 'sculpt') {
+        const target = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
+        if (target?.isMesh) {
+          setRay(e.clientX, e.clientY);
+          const hits = raycaster.intersectObject(target, false);
+          if (hits.length) {
+            const p = hits[0].point;
+            const n = hits[0].face ? hits[0].face.normal.clone().transformDirection(target.matrixWorld).normalize() : new THREE.Vector3(0, 1, 0);
+            const r = eng.sculptOptsRef.radius;
+            eng.brushRing.visible = true;
+            eng.brushRing.position.copy(p).addScaledVector(n, 0.01);
+            eng.brushRing.lookAt(p.clone().add(n));
+            eng.brushRing.scale.set(r, r, r);
+            eng.brushRing.material.color.set(eng.sculptModeRef === 'carve' || eng.sculptModeRef === 'erase' ? 0xe11d48 : eng.sculptModeRef === 'smooth' ? 0x10b981 : 0x22d3ee);
+            if (eng.mirrorRef.x) {
+              eng.mirrorRing.visible = true;
+              const mp = p.clone(); mp.x = 2 * (eng.mirrorRef.offset || 0) - mp.x;
+              const mn = n.clone(); mn.x = -mn.x;
+              eng.mirrorRing.position.copy(mp).addScaledVector(mn, 0.01);
+              eng.mirrorRing.lookAt(mp.clone().add(mn));
+              eng.mirrorRing.scale.set(r, r, r);
+            } else eng.mirrorRing.visible = false;
+          } else { eng.brushRing.visible = false; eng.mirrorRing.visible = false; }
+        }
+      } else { eng.brushRing.visible = false; eng.mirrorRing.visible = false; }
+
+      if (eng.isSculpting) {
+        applySculptStep(e.clientX, e.clientY);
+        return;
+      }
+      if (!eng.isDrawing || tMode !== 'draw') return;
+      const hit = getDrawHit(e.clientX, e.clientY);
+      const stab = clamp(eng.drawOptsRef.stabilization || 0.35, 0, 0.9);
+      eng.stabPos.lerp(hit.pt, 1 - stab * 0.78);
+      const last = eng.currentPts[eng.currentPts.length - 1];
+      if (eng.stabPos.distanceTo(new THREE.Vector3(last.x, last.y, last.z)) > 0.03) {
+        eng.currentPts.push({ x: eng.stabPos.x, y: eng.stabPos.y, z: eng.stabPos.z, p: e.pressure > 0 ? e.pressure : 0.85, nx: hit.normal.x, ny: hit.normal.y, nz: hit.normal.z });
+        rebuildPreview();
+      }
+    };
+
+    const onPointerUp = (e) => {
+      eng.activePointers.delete(e.pointerId);
+      if (eng.activePointers.size === 0) controls.enabled = true;
+
+      if (eng.isSculpting) {
+        eng.isSculpting = false;
+        const target = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
+        if (target?.isMesh && eng.sculptStartPos) {
+          const prev = eng.sculptStartPos;
+          const after = new Float32Array(target.geometry.attributes.position.array);
+          pushHistory({
+            undo: () => { if (target.geometry.attributes.position.array.length === prev.length) { target.geometry.attributes.position.array.set(prev); target.geometry.attributes.position.needsUpdate = true; target.geometry.computeVertexNormals(); } },
+            redo: () => { if (target.geometry.attributes.position.array.length === after.length) { target.geometry.attributes.position.array.set(after); target.geometry.attributes.position.needsUpdate = true; target.geometry.computeVertexNormals(); } },
+          });
+        }
+        eng.sculptHash = null; eng.sculptStartPos = null;
+        return;
+      }
+
+      if (!eng.isDrawing) return;
+      eng.isDrawing = false;
+      if (eng.currentPts.length >= 2) {
+        const pts = [...eng.currentPts];
+        eng.currentPts = [];
+        rebuildPreview();
+        const created = [];
+        const addStroke = (sPts) => {
+          const id = uid('str');
+          const geo = buildStrokeGeometry(sPts, eng.drawOptsRef);
+          const mat = new THREE.MeshStandardMaterial({
+            color: eng.colorRef, roughness: eng.roughRef, metalness: eng.metalRef,
+            emissive: eng.emisRef > 0 ? eng.colorRef : '#000000', emissiveIntensity: eng.emisRef,
+            transparent: eng.opacRef < 1, opacity: eng.opacRef, side: THREE.DoubleSide,
+          });
+          const mesh = new THREE.Mesh(geo, mat);
+          mesh.castShadow = true; mesh.receiveShadow = true;
+          mesh.userData = { id, name: `${isRTL ? 'خط' : 'Stroke'} ${eng.objectsMap.size + 1}`, kind: 'stroke' };
+          eng.scene.add(mesh);
+          eng.objectsMap.set(id, mesh);
+          created.push({ id, mesh });
+        };
+        addStroke(pts);
+        if (eng.mirrorRef.x) {
+          const off = eng.mirrorRef.offset || 0;
+          addStroke(pts.map((pt) => ({ ...pt, x: 2 * off - pt.x })));
+        }
+        refreshSceneMeta();
+        pushHistory({
+          undo: () => { created.forEach(({ id, mesh }) => { eng.scene.remove(mesh); eng.objectsMap.delete(id); }); },
+          redo: () => { created.forEach(({ id, mesh }) => { eng.scene.add(mesh); eng.objectsMap.set(id, mesh); }); },
+        });
+      }
+    };
+
+    const el = renderer.domElement;
+    el.addEventListener('pointerdown', onPointerDown);
+    el.addEventListener('pointermove', onPointerMove);
+    el.addEventListener('pointerup', onPointerUp);
+    el.addEventListener('pointercancel', onPointerUp);
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    let rafId = 0, frames = 0, lastT = performance.now(), prevNow = performance.now();
+    const animate = (now) => {
+      rafId = requestAnimationFrame(animate);
+      const dt = Math.min(0.1, (now - prevNow) / 1000);
+      prevNow = now;
+
+      // Live Keyframe Playback
+      if (eng.isPlayingRef && eng.keyframesRef.length >= 2) {
+        eng.playTime = (eng.playTime + dt) % Math.max(0.2, eng.animDurationRef);
+        const kfs = eng.keyframesRef;
+        const idxF = (eng.playTime / eng.animDurationRef) * (kfs.length - 1);
+        const i0 = Math.floor(idxF), i1 = Math.min(kfs.length - 1, i0 + 1), f = idxF - i0;
+        const k0 = kfs[i0].rots, k1 = kfs[i1].rots;
+        eng.bonesMap.forEach((bone, bid) => {
+          if (k0[bid] && k1[bid]) {
+            const q0 = new THREE.Quaternion().setFromEuler(new THREE.Euler(...k0[bid]));
+            const q1 = new THREE.Quaternion().setFromEuler(new THREE.Euler(...k1[bid]));
+            bone.quaternion.slerpQuaternions(q0, q1, f);
+          }
+        });
+      }
+
+      controls.update();
+      renderer.render(scene, eng.activeCam);
+      frames++;
+      const elapsed = now - lastT;
+      if (elapsed > 700) {
+        const fps = Math.round((frames * 1000) / elapsed);
+        setTelemetry((p) => ({ ...p, fps: Number.isFinite(fps) ? fps : 0, calls: renderer.info.render.calls }));
+        frames = 0; lastT = now;
+      }
+    };
+    rafId = requestAnimationFrame(animate);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onResize);
+      el.removeEventListener('webglcontextlost', onLost);
+      el.removeEventListener('webglcontextrestored', onRestored);
+      el.removeEventListener('pointerdown', onPointerDown);
+      el.removeEventListener('pointermove', onPointerMove);
+      el.removeEventListener('pointerup', onPointerUp);
+      el.removeEventListener('pointercancel', onPointerUp);
+      controls.dispose();
+      if (eng.envRT) eng.envRT.dispose();
+      renderer.dispose();
+      if (container.contains(el)) container.removeChild(el);
+    };
+  }, []);
+
+  // Sync grid/axes/mirror plane/camera
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (eng.grid) eng.grid.visible = settings.showGrid;
+    if (eng.axes) eng.axes.visible = settings.showAxes;
+    if (eng.keyLight) eng.keyLight.castShadow = settings.shadows;
+    if (eng.renderer) eng.renderer.setPixelRatio(settings.legacyMode ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+  }, [settings]);
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (eng.mirrorPlane) {
+      eng.mirrorPlane.visible = mirror.showPlane && (mirror.x || mirror.y || mirror.z);
+      eng.mirrorPlane.position.x = mirror.offset || 0;
+    }
+  }, [mirror]);
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng.perspCam || !eng.orthoCam || !eng.controls) return;
+    const next = isOrtho ? eng.orthoCam : eng.perspCam;
+    if (eng.activeCam !== next) {
+      next.position.copy(eng.activeCam.position);
+      next.quaternion.copy(eng.activeCam.quaternion);
+      eng.activeCam = next; eng.controls.object = next; eng.controls.update();
+    }
+  }, [isOrtho]);
+
+  // ============================================================================
+  // 10. ACTIONS: PRIMITIVES, AUTO-RIG, SUBDIVIDE, IMPORT, EXPORT
+  // ============================================================================
+
+  const handleAddPrimitive = (type) => {
+    const eng = engineRef.current;
+    const id = uid('prim');
+    let geo;
+    switch (type) {
+      case 'sphere': geo = new THREE.SphereGeometry(0.95, 24, 18); break;
+      case 'cube': geo = new THREE.BoxGeometry(1.4, 1.4, 1.4, 4, 4, 4); break;
+      case 'cylinder': geo = new THREE.CylinderGeometry(0.7, 0.7, 1.8, 20, 4); break;
+      case 'capsule': geo = new THREE.CapsuleGeometry(0.55, 1.3, 8, 20); break;
+      case 'cone': geo = new THREE.ConeGeometry(0.85, 1.8, 20, 3); break;
+      case 'torus': geo = new THREE.TorusGeometry(0.95, 0.28, 12, 24); break;
+      case 'plane': geo = new THREE.PlaneGeometry(2.2, 2.2, 8, 8); break;
+      case 'circle': geo = new THREE.CircleGeometry(1.0, 24); break;
+      case 'icosahedron': geo = new THREE.IcosahedronGeometry(0.95, 2); break;
+      default: geo = new THREE.BoxGeometry(1.4, 1.4, 1.4);
+    }
+    const mat = new THREE.MeshStandardMaterial({ color: activeColor, roughness, metalness, side: THREE.DoubleSide });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(0, 1.0, 0);
+    mesh.castShadow = true; mesh.receiveShadow = true;
+    mesh.userData = { id, name: t.shapes[type] || type, kind: 'primitive' };
+    eng.scene.add(mesh);
+    eng.objectsMap.set(id, mesh);
+    setSelectedId(id); setHasInteracted(true); setShowShapeMenu(false);
+    refreshSceneMeta();
+  };
+
+  const handleSubdivideSelected = (deep = false) => {
+    const eng = engineRef.current;
+    const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
+    if (!mesh?.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
+    let g = subdivideGeometry1x(mesh.geometry, topoOpts.smoothFactor);
+    if (!g) { toast(t.triCapWarn, 'error'); return; }
+    if (deep) {
+      const g2 = subdivideGeometry1x(g, topoOpts.smoothFactor);
+      if (g2) { g.dispose(); g = g2; } else toast(t.triCapWarn, 'warning');
+    }
+    mesh.geometry.dispose();
+    mesh.geometry = g;
+    refreshSceneMeta(); refreshOverlays();
+  };
+
+  const handleAutoRigAndBind = (bindImmediately = true) => {
+    const eng = engineRef.current;
+    const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
+    if (!mesh?.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
+
+    // Clear previous bones cleanly
+    eng.bonesMap.clear(); eng.boneGizmos.clear(); eng.rootBones = [];
+    while (eng.bonesGroup.children.length) eng.bonesGroup.remove(eng.bonesGroup.children[0]);
+
+    const specs = generateAutoRigBones(mesh, rigTemplate);
+    const byName = new Map();
+    const allBones = [];
+    specs.forEach((sp) => {
+      const b = new THREE.Bone();
+      b.name = sp.name;
+      const bid = uid('bone');
+      if (sp.parent && byName.has(sp.parent)) {
+        const parent = byName.get(sp.parent);
+        const pw = new THREE.Vector3(); parent.getWorldPosition(pw);
+        b.position.set(sp.pos[0] - pw.x, sp.pos[1] - pw.y, sp.pos[2] - pw.z);
+        parent.add(b);
+      } else {
+        b.position.set(...sp.pos);
+        eng.bonesGroup.add(b);
+        eng.rootBones.push(b);
+      }
+      byName.set(sp.name, b);
+      registerBoneVisual(b, bid);
+      allBones.push(b);
+    });
+    eng.bonesGroup.updateMatrixWorld(true);
+    rebuildSkeletonHelper();
+    refreshBonesMeta();
+
+    if (bindImmediately) {
+      mesh.updateMatrixWorld(true);
+      const geo = mesh.geometry.clone();
+      computeCapsuleSkinWeights(geo, mesh.matrixWorld, allBones, weightSharpness, sideMask);
+      const skeleton = new THREE.Skeleton(allBones);
+      skeleton.calculateInverses();
+      const skinned = new THREE.SkinnedMesh(geo, mesh.material.clone());
+      skinned.userData = { ...mesh.userData };
+      skinned.position.copy(mesh.position);
+      skinned.rotation.copy(mesh.rotation);
+      skinned.scale.copy(mesh.scale);
+      skinned.castShadow = true; skinned.receiveShadow = true;
+      skinned.updateMatrixWorld(true);
+      skinned.add(eng.rootBones[0]);
+      skinned.bind(skeleton, skinned.matrixWorld.clone());
+      eng.scene.remove(mesh);
+      mesh.geometry.dispose();
+      eng.scene.add(skinned);
+      eng.objectsMap.set(selectedId, skinned);
+      refreshSceneMeta();
+      toast(isRTL ? 'تم الربط التلقائي بنجاح! اختر أي عظمة وحركها.' : 'Auto-Rig bound successfully! Select any bone to pose.', 'success');
+    } else {
+      toast(isRTL ? 'تم توليد العظام. عدّلها ثم اضغط ربط.' : 'Bones generated. Adjust joints then click Bind.', 'info');
+    }
+  };
+
+  const handleSaveKeyframe = () => {
+    const rots = {};
+    engineRef.current.bonesMap.forEach((b, id) => { rots[id] = [b.rotation.x, b.rotation.y, b.rotation.z]; });
+    setKeyframes((k) => [...k, { id: uid('kf'), rots }]);
+    toast(isRTL ? 'تم حفظ لقطة الحركة' : 'Keyframe saved', 'success');
+  };
+
+  const handleResetPose = () => {
+    engineRef.current.bonesMap.forEach((b) => b.rotation.set(0, 0, 0));
+    setIsPlaying(false);
+    refreshBonesMeta();
+  };
+
+  const handleImportFiles = async (files) => {
+    const eng = engineRef.current;
+    for (const file of Array.from(files)) {
+      const ext = file.name.split('.').pop().toLowerCase();
+      try {
+        if (ext === 'glb' || ext === 'gltf') {
+          const url = URL.createObjectURL(file);
+          new GLTFLoader().load(url, (gltf) => {
+            URL.revokeObjectURL(url);
+            const root = gltf.scene;
+            if (settings.autoNormalize) {
+              const box = new THREE.Box3().setFromObject(root);
+              const size = box.getSize(new THREE.Vector3());
+              const s = 3.0 / Math.max(size.x, size.y, size.z, 0.001);
+              root.scale.setScalar(s);
+              root.position.sub(box.getCenter(new THREE.Vector3()).multiplyScalar(s));
+            }
+            const id = uid('imp');
+            root.userData = { id, name: file.name, kind: 'imported' };
+            root.traverse((c) => {
+              if (c.isBone) registerBoneVisual(c, uid('bone'));
+            });
+            eng.scene.add(root); eng.objectsMap.set(id, root);
+            setSelectedId(id); setHasInteracted(true);
+            refreshSceneMeta(); refreshBonesMeta();
+            toast(`${isRTL ? 'تم استيراد' : 'Imported'} ${file.name}`, 'success');
+          }, undefined, (e) => { URL.revokeObjectURL(url); toast(e.message, 'error'); });
+        } else if (ext === 'obj') {
+          const obj = new OBJLoader().parse(await file.text());
+          const id = uid('imp');
+          obj.userData = { id, name: file.name, kind: 'imported' };
+          eng.scene.add(obj); eng.objectsMap.set(id, obj);
+          setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
+        } else if (ext === 'stl') {
+          const geo = new STLLoader().parse(await file.arrayBuffer());
+          geo.computeVertexNormals();
+          const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: activeColor, roughness: 0.5 }));
+          const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported' };
+          eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
+          setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
+        } else if (ext === 'ply') {
+          const geo = new PLYLoader().parse(await file.arrayBuffer());
+          geo.computeVertexNormals();
+          const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: '#fff', vertexColors: !!geo.attributes.color }));
+          const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported' };
+          eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
+          setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
+        } else if (['png', 'jpg', 'jpeg', 'webp'].includes(ext)) {
+          const tex = new THREE.TextureLoader().load(URL.createObjectURL(file));
+          tex.colorSpace = THREE.SRGBColorSpace;
+          const plane = new THREE.Mesh(new THREE.PlaneGeometry(3, 3), new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.85, side: THREE.DoubleSide }));
+          const id = uid('ref'); plane.position.set(0, 1.5, -1.5); plane.userData = { id, name: file.name, kind: 'ref' };
+          eng.scene.add(plane); eng.objectsMap.set(id, plane);
+          setHasInteracted(true); refreshSceneMeta();
+        }
+      } catch (err) { toast(err.message, 'error'); }
+    }
+  };
+
+  const handleExportGLB = () => {
+    const grp = new THREE.Group();
+    engineRef.current.objectsMap.forEach((o) => { if (o.visible) grp.add(o.clone()); });
+    new GLTFExporter().parse(grp, (res) => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([res], { type: 'model/gltf-binary' }));
+      a.download = 'aetherform_v3.glb'; a.click();
+      toast('Exported .GLB', 'success');
+    }, (e) => toast(e.message, 'error'), { binary: true });
+  };
+
+  const handleExportOBJ = () => {
+    const grp = new THREE.Group();
+    engineRef.current.objectsMap.forEach((o) => { if (o.visible) grp.add(o.clone()); });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([new OBJExporter().parse(grp)], { type: 'text/plain' }));
+    a.download = 'aetherform_v3.obj'; a.click();
+  };
+
+  const handleExportPNG = () => {
+    const eng = engineRef.current;
+    const oldBg = eng.scene.background;
+    if (transparentPng) eng.scene.background = null;
+    eng.renderer.render(eng.scene, eng.activeCam);
+    const a = document.createElement('a');
+    a.href = eng.renderer.domElement.toDataURL('image/png');
+    a.download = 'aetherform_v3.png'; a.click();
+    if (transparentPng) eng.scene.background = oldBg;
+  };
+
+  const handleClearScene = () => {
+    const eng = engineRef.current;
+    eng.objectsMap.forEach((o) => { eng.scene.remove(o); disposeMeshResources(o); });
+    eng.objectsMap.clear(); eng.bonesMap.clear(); eng.boneGizmos.clear(); eng.rootBones = [];
+    while (eng.bonesGroup.children.length) eng.bonesGroup.remove(eng.bonesGroup.children[0]);
+    if (eng.skeletonHelper) { eng.scene.remove(eng.skeletonHelper); eng.skeletonHelper = null; }
+    setSelectedId(null); setSelectedBoneId(null); setKeyframes([]); setIsPlaying(false); setHasInteracted(false);
+    refreshSceneMeta(); refreshBonesMeta(); refreshOverlays();
+  };
+
+  const handleJoystickNudge = (dx, dy) => {
+    const eng = engineRef.current;
+    const bone = selectedBoneId ? eng.bonesMap.get(selectedBoneId) : null;
+    const obj = !bone && selectedId ? eng.objectsMap.get(selectedId) : null;
+    if (bone) {
+      bone.rotation.y += dx * 0.12; bone.rotation.x += dy * 0.12;
+      refreshBonesMeta();
+    } else if (obj) {
+      if (joystickMode === 'move') { obj.position.x += dx * 0.12; obj.position.y -= dy * 0.12; }
+      else if (joystickMode === 'rotate') { obj.rotation.y += dx * 0.1; obj.rotation.x += dy * 0.1; }
+      else obj.scale.setScalar(Math.max(0.1, obj.scale.x + (dx - dy) * 0.05));
+    } else {
+      eng.controls.target.x += dx * 0.15; eng.controls.target.y -= dy * 0.15;
+    }
+  };
+
+  // True Color SV Square
+  const rgb = useMemo(() => hexToRgb(activeColor), [activeColor]);
+  const hsv = useMemo(() => rgbToHsv(rgb.r, rgb.g, rgb.b), [rgb]);
+  useEffect(() => {
+    const c = svCanvasRef.current;
+    if (!c || rightTab !== 'color') return;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = `hsl(${hsv.h}, 100%, 50%)`; ctx.fillRect(0, 0, c.width, c.height);
+    const wg = ctx.createLinearGradient(0, 0, c.width, 0); wg.addColorStop(0, '#fff'); wg.addColorStop(1, 'transparent');
+    ctx.fillStyle = wg; ctx.fillRect(0, 0, c.width, c.height);
+    const bg = ctx.createLinearGradient(0, 0, 0, c.height); bg.addColorStop(0, 'transparent'); bg.addColorStop(1, '#000');
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, c.width, c.height);
+  }, [hsv.h, rightTab]);
+
+  const onSvPointer = (e) => {
+    const c = svCanvasRef.current; if (!c) return;
+    const r = c.getBoundingClientRect();
+    const s = clamp(((e.clientX - r.left) / r.width) * 100, 0, 100);
+    const v = clamp((1 - (e.clientY - r.top) / r.height) * 100, 0, 100);
+    const n = hsvToRgb(hsv.h, s, v);
+    setActiveColor(rgbToHex(n.r, n.g, n.b));
+  };
+
+  // ============================================================================
+  // 11. RENDER STUDIO UI
+  // ============================================================================
+
+  return (
+    <div dir={isRTL ? 'rtl' : 'ltr'} className="relative w-full h-screen overflow-hidden select-none bg-[#0d0f14] text-slate-100" style={{ fontFamily: 'system-ui, sans-serif' }}>
+      <input ref={fileInputRef} type="file" multiple accept=".glb,.gltf,.obj,.stl,.ply,.png,.jpg,.jpeg,.webp,.json" onChange={(e) => e.target.files && handleImportFiles(e.target.files)} className="hidden" />
+
+      {/* FULL-BLEED 3D VIEWPORT */}
+      <div ref={mountRef} className="absolute inset-0 w-full h-full" />
+
+      {/* EMPTY STATE HINT */}
+      {!hasInteracted && objectsMeta.length === 0 && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
+          <div className="pointer-events-auto max-w-md rounded-2xl border border-[#283044] bg-[#151922]/85 backdrop-blur-md p-6 text-center shadow-2xl space-y-3">
+            <Sparkles className="w-8 h-8 text-[#4f8cff] mx-auto" />
+            <h2 className="text-base font-bold">{t.emptyTitle}</h2>
+            <p className="text-xs text-slate-300 leading-relaxed">{t.emptyBody}</p>
+            <div className="flex flex-wrap justify-center gap-2 pt-2">
+              <button onClick={() => setShowShapeMenu(true)} className="px-3.5 py-2 rounded-lg bg-[#4f8cff]/20 border border-[#4f8cff]/50 text-[#4f8cff] text-xs font-bold flex items-center gap-1.5"><Box className="w-4 h-4" />{t.addShape}</button>
+              <button onClick={() => fileInputRef.current?.click()} className="px-3.5 py-2 rounded-lg bg-white/10 border border-[#283044] text-xs font-bold flex items-center gap-1.5"><Upload className="w-4 h-4" />{t.importBtn}</button>
+              <button onClick={() => { setTool('draw'); setHasInteracted(true); }} className="px-3.5 py-2 rounded-lg bg-[#22d3ee]/15 border border-[#22d3ee]/40 text-[#22d3ee] text-xs font-bold flex items-center gap-1.5"><PenTool className="w-4 h-4" />{t.startDraw}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* WEBGL LOST BANNER */}
+      {webglLost && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="rounded-xl border border-rose-500/50 bg-[#151922] p-5 text-center space-y-3">
+            <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto" />
+            <p className="text-sm">{t.webglLost}</p>
+            <button onClick={() => window.location.reload()} className="px-4 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-bold">{t.retry}</button>
+          </div>
+        </div>
+      )}
+
+      {/* TOP BAR */}
+      <header className="absolute top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 px-3 py-2 border-b border-[#283044] bg-[#151922]/90 backdrop-blur-md">
+        <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0d0f14] border border-[#283044]">
+            <Sparkles className="w-4 h-4 text-[#4f8cff]" />
+            <span className="text-xs font-bold hidden sm:inline">{t.appName}</span>
+            <span className="text-[9px] text-[#22d3ee] font-mono">{t.version}</span>
+          </div>
+          <button onClick={handleClearScene} title={t.newProject} className="px-2 py-1 rounded-md border border-[#283044] bg-white/5 hover:border-[#4f8cff] text-[11px] flex items-center gap-1"><Plus className="w-3.5 h-3.5" /><span className="hidden md:inline">{t.newProject}</span></button>
+          <button onClick={() => setShowShapeMenu((s) => !s)} className="px-2 py-1 rounded-md bg-[#4f8cff]/15 border border-[#4f8cff]/40 text-[#4f8cff] text-[11px] font-bold flex items-center gap-1"><Box className="w-3.5 h-3.5" /><span className="hidden sm:inline">{t.addShape}</span></button>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button onClick={handleUndo} disabled={!historyInfo.canUndo} className="p-1.5 rounded hover:bg-white/10 disabled:opacity-30"><Undo2 className="w-4 h-4" /></button>
+          <button onClick={handleRedo} disabled={!historyInfo.canRedo} className="p-1.5 rounded hover:bg-white/10 disabled:opacity-30"><Redo2 className="w-4 h-4" /></button>
+          <div className="h-4 w-px bg-[#283044] mx-1" />
+          <button onClick={() => setMirror((m) => ({ ...m, x: false, y: false, z: false }))} className={`px-2 py-1 rounded text-[10px] font-bold border ${!mirror.x && !mirror.y && !mirror.z ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' : 'border-transparent text-slate-400'}`}>{t.mirrorSingle}</button>
+          <button onClick={() => setMirror((m) => ({ ...m, x: !m.x }))} className={`px-2 py-1 rounded text-[10px] font-bold border ${mirror.x ? 'bg-[#f59e0b]/20 text-[#f59e0b] border-[#f59e0b]/50' : 'border-transparent text-slate-400'}`}>X ↔</button>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button onClick={() => setLang((l) => (l === 'ar' ? 'en' : 'ar'))} className="px-2 py-1 rounded border border-[#283044] text-[10px] font-bold flex items-center gap-1"><Globe className="w-3.5 h-3.5 text-[#22d3ee]" />{lang === 'ar' ? 'EN' : 'عربي'}</button>
+          <button onClick={() => fileInputRef.current?.click()} title={t.importBtn} className="p-1.5 rounded hover:bg-white/10"><Upload className="w-4 h-4" /></button>
+          <button onClick={() => setShowExport(true)} title={t.exportBtn} className="p-1.5 rounded hover:bg-white/10 text-[#4f8cff]"><Download className="w-4 h-4" /></button>
+          <button onClick={() => setShowSettings(true)} title={t.settings} className="p-1.5 rounded hover:bg-white/10"><Settings className="w-4 h-4" /></button>
+          <button onClick={() => setRightOpen((o) => !o)} className="p-1.5 rounded hover:bg-white/10">{rightOpen ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}</button>
+        </div>
+      </header>
+
+      {/* ADD PRIMITIVE POPOVER */}
+      {showShapeMenu && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-30 w-72 rounded-2xl border border-[#283044] bg-[#151922]/95 backdrop-blur-md p-3 shadow-2xl">
+          <div className="flex justify-between items-center mb-2"><span className="text-xs font-bold">{t.addShape}</span><button onClick={() => setShowShapeMenu(false)}><X className="w-4 h-4" /></button></div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {Object.keys(t.shapes).map((k) => (
+              <button key={k} onClick={() => handleAddPrimitive(k)} className="py-2 px-2 rounded-lg border border-[#283044] bg-[#0d0f14] hover:border-[#4f8cff] text-xs">{t.shapes[k]}</button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* VERTICAL TOOL RAIL */}
+      <aside className={`absolute ${isRTL ? 'right-3' : 'left-3'} top-16 z-20 flex flex-col gap-1 p-1.5 rounded-xl border border-[#283044] bg-[#151922]/90 backdrop-blur-md shadow-xl`}>
+        {[
+          { id: 'draw', icon: PenTool, label: t.drawTool, tab: 'tool' },
+          { id: 'sculpt', icon: Hammer, label: t.sculptTool, tab: 'sculpt', accent: '#22d3ee' },
+          { id: 'select', icon: MousePointer2, label: t.selectTool, tab: 'scene' },
+          { id: 'bone', icon: Bone, label: t.boneTool, tab: 'bones', accent: '#a78bfa' },
+          { id: 'eyedropper', icon: Pipette, label: t.eyedropper, tab: 'color' },
+          { id: 'erase', icon: Eraser, label: t.eraseTool, tab: 'scene', accent: '#fb7185' },
+        ].map((item) => {
+          const Icon = item.icon;
+          const act = tool === item.id;
+          return (
+            <button key={item.id} title={item.label} onClick={() => { setTool(item.id); if (item.tab) setRightTab(item.tab); }}
+              className={`p-2 rounded-lg border transition ${act ? 'bg-white/10 text-white border-[#4f8cff]' : 'border-transparent text-slate-400 hover:bg-white/5'}`}
+              style={act && item.accent ? { borderColor: item.accent, color: item.accent } : undefined}>
+              <Icon className="w-4 h-4" />
+            </button>
+          );
+        })}
+      </aside>
+
+      {/* RIGHT INSPECTOR */}
+      {rightOpen && (
+        <aside className={`absolute ${isRTL ? 'left-3' : 'right-3'} top-16 bottom-16 z-20 w-72 sm:w-80 flex flex-col rounded-xl border border-[#283044] bg-[#151922]/92 backdrop-blur-md shadow-2xl overflow-hidden`}>
+          <div className="flex border-b border-[#283044] bg-[#0d0f14]/60 text-[10px]">
+            {[
+              { id: 'tool', label: t.tabTool, icon: Sliders },
+              { id: 'sculpt', label: t.tabSculpt, icon: Hammer },
+              { id: 'topo', label: t.tabTopo, icon: Grid3x3 },
+              { id: 'bones', label: t.tabBones, icon: Bone },
+              { id: 'color', label: t.tabColor, icon: Palette },
+              { id: 'scene', label: t.tabScene, icon: Layers },
+            ].map((tb) => {
+              const Icon = tb.icon;
+              return (
+                <button key={tb.id} onClick={() => setRightTab(tb.id)} className={`flex-1 flex flex-col items-center gap-0.5 py-2 border-b-2 ${rightTab === tb.id ? 'border-[#4f8cff] text-[#4f8cff] bg-[#4f8cff]/5' : 'border-transparent text-slate-400'}`}>
+                  <Icon className="w-3.5 h-3.5" /><span>{tb.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
+            {/* DRAW TOOL TAB */}
+            {rightTab === 'tool' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 gap-1">
+                  {[{ id: 'camera', l: t.planeCamera }, { id: 'surface', l: t.planeSurface }, { id: 'xz', l: t.planeXZ }, { id: 'xy', l: t.planeXY }].map((pm) => (
+                    <button key={pm.id} onClick={() => setPlaneMode(pm.id)} className={`py-1.5 rounded border text-[11px] ${planeMode === pm.id ? 'border-[#4f8cff] bg-[#4f8cff]/15 text-[#4f8cff]' : 'border-[#283044] bg-[#0d0f14]'}`}>{pm.l}</button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {CROSS_SECTIONS.map((cs) => (
+                    <button key={cs.id} onClick={() => setDrawOpts((o) => ({ ...o, crossSection: cs.id }))} className={`py-1.5 rounded border text-[10px] ${drawOpts.crossSection === cs.id ? 'border-[#22d3ee] bg-[#22d3ee]/15 text-[#22d3ee]' : 'border-[#283044] bg-[#0d0f14]'}`}>{isRTL ? cs.nameAr : cs.nameEn}</button>
+                  ))}
+                </div>
+                <label className="block space-y-1"><div className="flex justify-between"><span>{t.thickness}</span><span>{drawOpts.radius.toFixed(3)}</span></div><input type="range" min="0.01" max="0.25" step="0.005" value={drawOpts.radius} onChange={(e) => setDrawOpts((o) => ({ ...o, radius: +e.target.value }))} className="w-full accent-[#4f8cff]" /></label>
+                <label className="block space-y-1"><div className="flex justify-between"><span>{t.depth}</span><span>{drawOpts.depth.toFixed(2)}</span></div><input type="range" min="0.15" max="2.0" step="0.05" value={drawOpts.depth} onChange={(e) => setDrawOpts((o) => ({ ...o, depth: +e.target.value }))} className="w-full accent-[#4f8cff]" /></label>
+                <label className="block space-y-1"><div className="flex justify-between"><span>{t.smoothing}</span><span>{Math.round(drawOpts.stabilization * 100)}%</span></div><input type="range" min="0" max="0.9" step="0.05" value={drawOpts.stabilization} onChange={(e) => setDrawOpts((o) => ({ ...o, stabilization: +e.target.value }))} className="w-full accent-[#4f8cff]" /></label>
+              </div>
+            )}
+
+            {/* SCULPT TAB */}
+            {rightTab === 'sculpt' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 gap-1.5">
+                  {[
+                    { id: 'add', l: t.sculptAdd }, { id: 'carve', l: t.sculptCarve },
+                    { id: 'erase', l: t.sculptErase }, { id: 'smooth', l: t.sculptSmooth },
+                    { id: 'flatten', l: t.sculptFlatten }, { id: 'paint', l: t.sculptPaint },
+                  ].map((sm) => (
+                    <button key={sm.id} onClick={() => { setSculptMode(sm.id); setTool('sculpt'); }} className={`py-2 rounded border text-[11px] font-semibold ${sculptMode === sm.id ? 'border-[#22d3ee] bg-[#22d3ee]/15 text-[#22d3ee]' : 'border-[#283044] bg-[#0d0f14]'}`}>{sm.l}</button>
+                  ))}
+                </div>
+                <label className="block space-y-1"><div className="flex justify-between"><span>{t.radius}</span><span>{sculptOpts.radius.toFixed(2)}</span></div><input type="range" min="0.08" max="1.6" step="0.02" value={sculptOpts.radius} onChange={(e) => setSculptOpts((o) => ({ ...o, radius: +e.target.value }))} className="w-full accent-[#22d3ee]" /></label>
+                <label className="block space-y-1"><div className="flex justify-between"><span>{t.strength}</span><span>{sculptOpts.strength.toFixed(3)}</span></div><input type="range" min="0.01" max="0.25" step="0.005" value={sculptOpts.strength} onChange={(e) => setSculptOpts((o) => ({ ...o, strength: +e.target.value }))} className="w-full accent-[#22d3ee]" /></label>
+              </div>
+            )}
+
+            {/* TOPOLOGY & AUTO-GRID TAB */}
+            {rightTab === 'topo' && (
+              <div className="space-y-3">
+                <div className="text-[11px] font-bold text-slate-300">{t.topoOverlays}</div>
+                <div className="grid grid-cols-1 gap-1.5">
+                  <button onClick={() => setTopoOpts((o) => ({ ...o, wire: !o.wire }))} className={`py-1.5 rounded border ${topoOpts.wire ? 'border-[#4f8cff] bg-[#4f8cff]/15 text-[#4f8cff]' : 'border-[#283044] bg-[#0d0f14]'}`}>{t.stdWireframe}</button>
+                  <button onClick={() => setTopoOpts((o) => ({ ...o, cage: !o.cage }))} className={`py-1.5 rounded border ${topoOpts.cage ? 'border-[#4f8cff] bg-[#4f8cff]/15 text-[#4f8cff]' : 'border-[#283044] bg-[#0d0f14]'}`}>{t.deepCage}</button>
+                  <button onClick={() => setTopoOpts((o) => ({ ...o, autoTris: !o.autoTris }))} className={`py-1.5 rounded border ${topoOpts.autoTris ? 'border-[#22d3ee] bg-[#22d3ee]/15 text-[#22d3ee]' : 'border-[#283044] bg-[#0d0f14]'}`}>{t.autoTrisOverlay}</button>
+                </div>
+                <label className="block space-y-1"><div className="flex justify-between"><span>{t.lineOpacity}</span><span>{Math.round(topoOpts.opacity * 100)}%</span></div><input type="range" min="0.1" max="1" step="0.05" value={topoOpts.opacity} onChange={(e) => setTopoOpts((o) => ({ ...o, opacity: +e.target.value }))} className="w-full accent-[#22d3ee]" /></label>
+                <div className="pt-2 border-t border-[#283044] space-y-2">
+                  <div className="text-[11px] font-bold text-slate-300">{t.topoOps}</div>
+                  <button onClick={() => handleSubdivideSelected(false)} className="w-full py-2 rounded border border-[#4f8cff]/40 bg-[#4f8cff]/15 text-[#4f8cff] font-semibold">{t.subdivNormal}</button>
+                  <button onClick={() => handleSubdivideSelected(true)} className="w-full py-2 rounded border border-[#22d3ee]/40 bg-[#22d3ee]/15 text-[#22d3ee] font-semibold">{t.subdivDeep}</button>
+                </div>
+              </div>
+            )}
+
+            {/* BONES & AUTO-RIG TAB */}
+            {rightTab === 'bones' && (
+              <div className="space-y-3">
+                <div className="text-[11px] font-bold text-[#a78bfa]">{t.autoRigTitle}</div>
+                <select value={rigTemplate} onChange={(e) => setRigTemplate(e.target.value)} className="w-full p-2 rounded border border-[#283044] bg-[#0d0f14] text-xs">
+                  <option value="humanoid">{t.templateHumanoid}</option>
+                  <option value="quadruped">{t.templateQuad}</option>
+                  <option value="chain">{t.templateChain}</option>
+                  <option value="root">{t.templateRoot}</option>
+                </select>
+                <label className="block space-y-1"><div className="flex justify-between"><span>{t.weightSharpness}</span><span>{weightSharpness.toFixed(1)}</span></div><input type="range" min="1" max="6" step="0.2" value={weightSharpness} onChange={(e) => setWeightSharpness(+e.target.value)} className="w-full accent-[#a78bfa]" /></label>
+                <button onClick={() => handleAutoRigAndBind(true)} className="w-full py-2 rounded-lg bg-[#a78bfa]/25 border border-[#a78bfa]/60 text-white font-bold">{t.autoRigBind}</button>
+                <div className="flex gap-1.5">
+                  <button onClick={() => setTool('bone')} className="flex-1 py-1.5 rounded border border-[#283044] bg-[#0d0f14] text-[10px]">+ {t.addBoneClick}</button>
+                  <button onClick={handleResetPose} className="px-2 py-1.5 rounded border border-[#283044] bg-[#0d0f14] text-[10px]">{t.resetPose}</button>
+                </div>
+                <div className="flex gap-1.5 pt-2 border-t border-[#283044]">
+                  <button onClick={handleSaveKeyframe} className="flex-1 py-1.5 rounded border border-[#4f8cff]/40 bg-[#4f8cff]/15 text-[#4f8cff] text-[10px] font-bold">{t.saveKeyframe} ({keyframes.length})</button>
+                  <button onClick={() => setIsPlaying((p) => !p)} className="px-3 py-1.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300">{isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}</button>
+                </div>
+                {bonesMeta.length === 0 ? <p className="text-[11px] text-slate-400">{t.noBones}</p> : (
+                  <div className="max-h-32 overflow-y-auto space-y-1">
+                    {bonesMeta.map((b) => (
+                      <button key={b.id} onClick={() => setSelectedBoneId(b.id)} className={`w-full flex justify-between px-2 py-1 rounded border text-[11px] ${selectedBoneId === b.id ? 'border-[#a78bfa] bg-[#a78bfa]/20' : 'border-[#283044] bg-[#0d0f14]'}`}>
+                        <span>{b.name}</span><Bone className="w-3 h-3 text-[#a78bfa]" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {selectedBoneId && (
+                  <div className="space-y-1.5 pt-2 border-t border-[#283044]">
+                    {['x', 'y', 'z'].map((ax) => {
+                      const bone = engineRef.current.bonesMap.get(selectedBoneId);
+                      const v = bone ? bone.rotation[ax] : 0;
+                      return (
+                        <label key={ax} className="block"><div className="flex justify-between uppercase text-[10px]"><span>Rot {ax}</span><span>{v.toFixed(2)}</span></div>
+                          <input type="range" min="-3.14" max="3.14" step="0.02" value={v} onChange={(e) => { if (bone) { bone.rotation[ax] = +e.target.value; refreshBonesMeta(); } }} className="w-full accent-[#a78bfa]" /></label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* TRUE COLOR TAB */}
+            {rightTab === 'color' && (
+              <div className="space-y-3">
+                <canvas ref={svCanvasRef} width={240} height={120} onPointerDown={onSvPointer} onPointerMove={(e) => e.buttons === 1 && onSvPointer(e)} className="w-full h-28 rounded-lg border border-[#283044] cursor-crosshair" />
+                <input type="range" min="0" max="360" value={hsv.h} onChange={(e) => { const n = hsvToRgb(+e.target.value, hsv.s, hsv.v); setActiveColor(rgbToHex(n.r, n.g, n.b)); }} className="w-full h-3 rounded appearance-none cursor-pointer" style={{ background: 'linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)' }} />
+                <div className="flex gap-2">
+                  <input type="color" value={activeColor} onChange={(e) => { setActiveColor(e.target.value); pushColorHistory(e.target.value); }} className="w-10 h-8 rounded bg-transparent border border-[#283044]" />
+                  <input value={activeColor} onChange={(e) => /^#[0-9a-fA-F]{6}$/.test(e.target.value) && setActiveColor(e.target.value)} className="flex-1 px-2 rounded border border-[#283044] bg-[#0d0f14] font-mono text-xs" />
+                </div>
+                <div className="flex flex-wrap gap-1">{recentColors.map((c) => <button key={c} onClick={() => setActiveColor(c)} className="w-6 h-6 rounded border border-white/20" style={{ backgroundColor: c }} />)}</div>
+                <div className="grid grid-cols-3 gap-1">{MATERIAL_PRESETS.map((mp) => <button key={mp.id} onClick={() => { setActiveColor(mp.color); setRoughness(mp.rough); setMetalness(mp.metal); }} className="py-1 rounded border border-[#283044] bg-[#0d0f14] text-[10px]">{isRTL ? mp.nameAr : mp.nameEn}</button>)}</div>
+              </div>
+            )}
+
+            {/* SCENE OUTLINER */}
+            {rightTab === 'scene' && (
+              <div className="space-y-1.5">
+                {objectsMeta.map((o) => (
+                  <div key={o.id} onClick={() => setSelectedId(o.id)} className={`flex items-center justify-between px-2 py-1.5 rounded border cursor-pointer ${selectedId === o.id ? 'border-[#4f8cff] bg-[#4f8cff]/15' : 'border-[#283044] bg-[#0d0f14]'}`}>
+                    <div className="min-w-0"><div className="truncate font-medium">{o.name}</div><div className="text-[9px] text-slate-500">{o.tris} tris {o.isSkinned ? '• Rigged' : ''}</div></div>
+                    <div className="flex gap-1">
+                      <button onClick={(e) => { e.stopPropagation(); const obj = engineRef.current.objectsMap.get(o.id); if (obj) { obj.visible = !obj.visible; refreshSceneMeta(); } }}>{o.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}</button>
+                      <button onClick={(e) => { e.stopPropagation(); const obj = engineRef.current.objectsMap.get(o.id); if (obj) { engineRef.current.scene.remove(obj); disposeMeshResources(obj); engineRef.current.objectsMap.delete(o.id); refreshSceneMeta(); } }} className="hover:text-rose-400"><Trash2 className="w-3.5 h-3.5" /></button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* FIXED BOTTOM-LEFT 2D TOUCH JOYSTICK (NEVER FLIPS IN RTL) */}
+      {showJoystick && (
+        <div dir="ltr" className="absolute left-4 bottom-14 z-20 p-2 rounded-2xl border border-[#283044] bg-[#151922]/90 backdrop-blur-md shadow-2xl flex flex-col items-center gap-1">
+          <div className="flex gap-1">{['move', 'rotate', 'scale'].map((m) => <button key={m} onClick={() => setJoystickMode(m)} className={`px-1.5 py-0.5 rounded text-[9px] uppercase font-bold ${joystickMode === m ? 'bg-[#4f8cff]/25 text-[#4f8cff]' : 'text-slate-400'}`}>{m}</button>)}</div>
+          <div className="grid grid-cols-3 gap-1">
+            <div /><button onClick={() => handleJoystickNudge(0, -1)} className="w-8 h-8 rounded-lg bg-[#0d0f14] border border-[#283044]">▲</button><div />
+            <button onClick={() => handleJoystickNudge(-1, 0)} className="w-8 h-8 rounded-lg bg-[#0d0f14] border border-[#283044]">◀</button>
+            <button onClick={() => handleJoystickNudge(0, 0)} className="w-8 h-8 rounded-lg bg-[#0d0f14] border border-[#283044] text-[#4f8cff] text-[9px]">●</button>
+            <button onClick={() => handleJoystickNudge(1, 0)} className="w-8 h-8 rounded-lg bg-[#0d0f14] border border-[#283044]">▶</button>
+            <div /><button onClick={() => handleJoystickNudge(0, 1)} className="w-8 h-8 rounded-lg bg-[#0d0f14] border border-[#283044]">▼</button><div />
+          </div>
+        </div>
+      )}
+
+      {/* BOTTOM TELEMETRY */}
+      <footer className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 px-3.5 py-1.5 rounded-full border border-[#283044] bg-[#151922]/90 backdrop-blur-md text-[10px] shadow-xl">
+        <button onClick={() => setShowJoystick((j) => !j)} className="flex items-center gap-1 hover:text-[#4f8cff]"><Gamepad2 className="w-3.5 h-3.5" />{t.joystick}</button>
+        <span className="font-mono text-slate-400">{telemetry.fps} FPS · {telemetry.tris} tris · {telemetry.calls} dc</span>
+      </footer>
+
+      {/* SETTINGS MODAL */}
+      {showSettings && (
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[#283044] bg-[#151922] p-5 space-y-3 text-xs shadow-2xl">
+            <div className="flex justify-between items-center"><h2 className="text-sm font-bold">{t.settings}</h2><button onClick={() => setShowSettings(false)}><X className="w-4 h-4" /></button></div>
+            <div className="flex justify-between items-center"><span>{t.language}</span><div className="flex gap-1"><button onClick={() => setLang('ar')} className={`px-3 py-1 rounded border ${lang === 'ar' ? 'border-[#4f8cff] bg-[#4f8cff]/20' : 'border-[#283044]'}`}>العربية</button><button onClick={() => setLang('en')} className={`px-3 py-1 rounded border ${lang === 'en' ? 'border-[#4f8cff] bg-[#4f8cff]/20' : 'border-[#283044]'}`}>English</button></div></div>
+            <label className="flex justify-between"><span>{t.stylusOnly}</span><input type="checkbox" checked={settings.stylusOnly} onChange={(e) => setSettings((s) => ({ ...s, stylusOnly: e.target.checked }))} /></label>
+            <label className="flex justify-between"><span>{t.legacyMode}</span><input type="checkbox" checked={settings.legacyMode} onChange={(e) => setSettings((s) => ({ ...s, legacyMode: e.target.checked }))} /></label>
+            <label className="flex justify-between"><span>{t.showGrid}</span><input type="checkbox" checked={settings.showGrid} onChange={(e) => setSettings((s) => ({ ...s, showGrid: e.target.checked }))} /></label>
+            <label className="flex justify-between"><span>{t.shadows}</span><input type="checkbox" checked={settings.shadows} onChange={(e) => setSettings((s) => ({ ...s, shadows: e.target.checked }))} /></label>
+            <div className="pt-2 border-t border-[#283044]">
+              <div className="text-[11px] font-bold mb-1">{t.diagnostics}</div>
+              {diagnostics.length === 0 ? <div className="text-emerald-400 text-[10px]">{t.noErrors}</div> : diagnostics.map((d) => <div key={d.id} className="text-[10px] text-rose-300 font-mono">{d.time}: {d.msg}</div>)}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EXPORT MODAL */}
+      {showExport && (
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm rounded-2xl border border-[#283044] bg-[#151922] p-5 space-y-2.5 text-xs shadow-2xl">
+            <div className="flex justify-between items-center"><h2 className="text-sm font-bold">{t.exportBtn}</h2><button onClick={() => setShowExport(false)}><X className="w-4 h-4" /></button></div>
+            <button onClick={handleExportGLB} className="w-full py-2.5 rounded-xl bg-[#4f8cff]/20 border border-[#4f8cff]/50 text-[#4f8cff] font-bold">.GLB (Blender / PBR / Rigged)</button>
+            <button onClick={handleExportOBJ} className="w-full py-2.5 rounded-xl bg-[#0d0f14] border border-[#283044] font-semibold">.OBJ (Mesh Only)</button>
+            <button onClick={handleExportPNG} className="w-full py-2.5 rounded-xl bg-[#0d0f14] border border-[#283044] font-semibold">.PNG Screenshot</button>
+            <label className="flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={transparentPng} onChange={(e) => setTransparentPng(e.target.checked)} />{t.transparentPng}</label>
+          </div>
+        </div>
+      )}
+
+      {/* TOASTS */}
+      <div className="absolute bottom-16 right-4 z-50 flex flex-col gap-2 pointer-events-none">
+        {toasts.map((ts) => <div key={ts.id} className="px-3 py-2 rounded-lg border border-[#283044] bg-[#151922]/95 text-xs shadow-xl">{ts.msg}</div>)}
+      </div>
+    </div>
+  );
+}
+
+function App() {
+  return (
+    <StudioErrorBoundary>
+      <AetherFormStudio />
+    </StudioErrorBoundary>
+  );
+}
+
+export default App;
