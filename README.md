@@ -17,3 +17,7 @@ npm run preview
 ```
 
 ينشئ `npm run build` ملفات الموقع الجاهزة للنشر داخل `dist/`.
+
+## النشر على GitHub Pages
+
+من إعدادات المستودع، غيّر **Settings → Pages → Build and deployment → Source** إلى **GitHub Actions**. بعدها ينشر ملف `.github/workflows/deploy.yml` الموقع تلقائياً عند كل تحديث لفرع `main`.
