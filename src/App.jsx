@@ -14,7 +14,7 @@ import {
   PALETTES, SOFT_TRI_WARN, clamp, hexToRgb, hsvToRgb, rgbToHex, rgbToHsv, uid,
 } from './data/constants.js';
 import {
-  applyGentleLaplacian, buildStrokeGeometry, buildWeldedVertexHash,
+  applyGentleLaplacian, buildExtrudedShapeGeometry, buildStrokeGeometry, buildWeldedVertexHash,
   computeCapsuleSkinWeights, disposeMeshResources, ensureNonIndexed,
   evalFalloff, generateAutoRigBones, getTriCount, repairMissingSkinWeights, safeDeleteTriangles,
   subdivideGeometry1x, applyLocalLaplacian, smoothWeldedNormals,
@@ -79,11 +79,19 @@ function AetherFormStudio() {
     taperEnd: 0.25,
     stabilization: 0.35,
     subdivisions: 8,
+    shapeDepth: 0.35,
+    shapeBevel: 0.02,
   });
 
   // Sculpt parameters
   const [sculptMode, setSculptMode] = useState('add'); // add | carve | erase | smooth | flatten | crease | inflate | grab | paint
-  const [sculptOpts, setSculptOpts] = useState({ radius: 0.45, strength: 0.08, falloff: 'smooth' });
+  const [sculptOpts, setSculptOpts] = useState({
+    radius: 0.45,
+    strength: 0.08,
+    falloff: 'smooth',
+    pressureSize: true,
+    pressureStrength: true,
+  });
   const [triangleTarget, setTriangleTarget] = useState(100000);
 
   // Topology overlays
@@ -130,8 +138,9 @@ function AetherFormStudio() {
     objectsMap: new Map(), previewGroup: new THREE.Group(),
     activePointers: new Map(),
     isDrawing: false, isSculpting: false,
-    currentPts: [], stabPos: null,
-    sculptHash: null, sculptTarget: null, sculptStartPos: null, sculptGrabOrigin: null, sculptGrabPlane: null,
+    currentPts: [], currentShapePts: [], stabPos: null,
+    twoFingerTap: null,
+    sculptHash: null, sculptTarget: null, sculptStartPos: null, sculptStartMap: new Map(), sculptGrabOrigin: null, sculptGrabPlane: null,
     undoStack: [], redoStack: [],
     playTime: 0,
     lastSculptAt: 0,
@@ -236,6 +245,21 @@ function AetherFormStudio() {
     refreshSceneMeta();
   }, [refreshSceneMeta]);
 
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      if (event.key.toLowerCase() === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) handleRedo();
+        else handleUndo();
+      } else if (event.key.toLowerCase() === 'y') {
+        event.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
   const applyEnvPreset = useCallback((presetId) => {
     const eng = engineRef.current;
     if (!eng.renderer || !eng.scene) return;
@@ -516,17 +540,23 @@ function AetherFormStudio() {
       return { pt: out, normal: pl.normal.clone() };
     };
 
-    const applySculptStep = (cx, cy) => {
-      const target = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
-      if (!target || !target.isMesh) return;
+    const applySculptStep = (cx, cy, pressure = 0.85) => {
+      const selected = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
+      if (!selected) return;
       setRay(cx, cy);
-      const hits = raycaster.intersectObject(target, false);
-      if (!hits.length) return;
-      const worldPt = hits[0].point.clone();
-      const worldN = hits[0].face ? hits[0].face.normal.clone().transformDirection(target.matrixWorld).normalize() : new THREE.Vector3(0, 1, 0);
+      const hits = raycaster.intersectObject(selected, true);
+      const hit = hits.find((item) => item.object.isMesh);
+      if (!hit) return;
+      const target = hit.object;
+      const worldPt = hit.point.clone();
+      const worldN = hit.face ? hit.face.normal.clone().transformDirection(target.matrixWorld).normalize() : new THREE.Vector3(0, 1, 0);
 
       const mode = eng.sculptModeRef;
-      const { radius, strength, falloff } = eng.sculptOptsRef;
+      const opts = eng.sculptOptsRef;
+      const pressure01 = clamp(pressure > 0 ? pressure : 0.85, 0.15, 1);
+      const radius = opts.radius * (opts.pressureSize ? (0.55 + pressure01 * 0.45) : 1);
+      const strength = opts.strength * (opts.pressureStrength ? (0.35 + pressure01 * 0.65) : 1);
+      const falloff = opts.falloff;
 
       // Real triangle erasing
       if (mode === 'erase') {
@@ -635,6 +665,37 @@ function AetherFormStudio() {
         c.geometry?.dispose(); c.material?.dispose();
         eng.previewGroup.remove(c);
       }
+      if (eng.toolRef === 'shape') {
+        if (eng.currentShapePts.length < 2) return;
+        if (eng.currentShapePts.length >= 3) {
+          const geo = buildExtrudedShapeGeometry(eng.currentShapePts, {
+            depth: eng.drawOptsRef.shapeDepth,
+            bevel: eng.drawOptsRef.shapeBevel,
+          });
+          if (geo) {
+            const mat = new THREE.MeshStandardMaterial({
+              color: eng.colorRef,
+              roughness: eng.roughRef,
+              metalness: eng.metalRef,
+              transparent: true,
+              opacity: 0.72,
+              side: THREE.DoubleSide,
+            });
+            eng.previewGroup.add(new THREE.Mesh(geo, mat));
+          }
+        }
+        const pts = eng.currentShapePts.map((p) => new THREE.Vector3(p.x, p.y, p.z));
+        if (pts.length >= 2) {
+          pts.push(pts[0]);
+          const outline = new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints(pts),
+            new THREE.LineBasicMaterial({ color: eng.colorRef, transparent: true, opacity: 0.9, depthTest: false }),
+          );
+          outline.renderOrder = 1000;
+          eng.previewGroup.add(outline);
+        }
+        return;
+      }
       if (eng.currentPts.length < 2) return;
       const mat = new THREE.MeshStandardMaterial({ color: eng.colorRef, roughness: eng.roughRef, metalness: eng.metalRef, side: THREE.DoubleSide });
       eng.previewGroup.add(new THREE.Mesh(buildStrokeGeometry(eng.currentPts, eng.drawOptsRef), mat));
@@ -650,6 +711,11 @@ function AetherFormStudio() {
       eng.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (eng.activePointers.size > 1) {
         eng.isDrawing = false; eng.isSculpting = false;
+        const pointers = Array.from(eng.activePointers.values());
+        const distance = pointers.length >= 2
+          ? Math.hypot(pointers[0].x - pointers[1].x, pointers[0].y - pointers[1].y)
+          : 0;
+        eng.twoFingerTap = { distance, moved: false, time: performance.now() };
         controls.enabled = true;
         return;
       }
@@ -663,9 +729,18 @@ function AetherFormStudio() {
         eng.stabPos = hit.pt.clone();
         eng.currentPts = [{ x: hit.pt.x, y: hit.pt.y, z: hit.pt.z, p: e.pressure > 0 ? e.pressure : 0.85, nx: hit.normal.x, ny: hit.normal.y, nz: hit.normal.z }];
         setHasInteracted(true);
+      } else if (tMode === 'shape') {
+        controls.enabled = false;
+        const hit = getDrawHit(e.clientX, e.clientY);
+        eng.isDrawing = true;
+        eng.currentShapePts = [{ x: hit.pt.x, y: hit.pt.y, z: hit.pt.z, p: e.pressure > 0 ? e.pressure : 0.85, nx: hit.normal.x, ny: hit.normal.y, nz: hit.normal.z }];
+        setHasInteracted(true);
       } else if (tMode === 'sculpt') {
-        const target = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
-        if (!target || !target.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
+        const selected = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
+        let target = null;
+        if (selected?.isMesh) target = selected;
+        else if (selected) selected.traverse((child) => { if (!target && child.isMesh) target = child; });
+        if (!target) { toast(t.selectMeshFirst, 'warning'); return; }
         if (target.isSkinnedMesh) {
           toast(isRTL ? t.restPoseWarn : 'Rigged mesh detected. Reset the pose before topology or sculpt edits.', 'warning');
           handleResetPose();
@@ -674,8 +749,14 @@ function AetherFormStudio() {
         eng.isSculpting = true;
         eng.sculptHash = buildWeldedVertexHash(target.geometry);
         eng.sculptStartPos = new Float32Array(target.geometry.attributes.position.array);
+        eng.sculptStartMap = new Map();
+        selected?.traverse((child) => {
+          if (child.isMesh && child.geometry?.attributes?.position) {
+            eng.sculptStartMap.set(child, new Float32Array(child.geometry.attributes.position.array));
+          }
+        });
         eng.sculptLastWorldPt = null;
-        applySculptStep(e.clientX, e.clientY);
+        applySculptStep(e.clientX, e.clientY, e.pressure);
       } else if (tMode === 'select' || tMode === 'pose') {
         setRay(e.clientX, e.clientY);
         const boneHits = raycaster.intersectObjects(Array.from(eng.boneGizmos.values()), false);
@@ -742,17 +823,28 @@ function AetherFormStudio() {
     };
 
     const onPointerMove = (e) => {
+      if (eng.activePointers.has(e.pointerId)) {
+        eng.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+      if (eng.activePointers.size >= 2 && eng.twoFingerTap) {
+        const pointers = Array.from(eng.activePointers.values());
+        const distance = Math.hypot(pointers[0].x - pointers[1].x, pointers[0].y - pointers[1].y);
+        if (Math.abs(distance - eng.twoFingerTap.distance) > 28) eng.twoFingerTap.moved = true;
+      }
       // Surface brush ring feedback
       const tMode = eng.toolRef;
       if (tMode === 'sculpt') {
-        const target = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
-        if (target?.isMesh) {
+        const selected = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
+        if (selected) {
           setRay(e.clientX, e.clientY);
-          const hits = raycaster.intersectObject(target, false);
-          if (hits.length) {
-            const p = hits[0].point;
-            const n = hits[0].face ? hits[0].face.normal.clone().transformDirection(target.matrixWorld).normalize() : new THREE.Vector3(0, 1, 0);
-            const r = eng.sculptOptsRef.radius;
+          const hits = raycaster.intersectObject(selected, true);
+          const hit = hits.find((item) => item.object.isMesh);
+          if (hit) {
+            const target = hit.object;
+            const p = hit.point;
+            const n = hit.face ? hit.face.normal.clone().transformDirection(target.matrixWorld).normalize() : new THREE.Vector3(0, 1, 0);
+            const pressure01 = clamp(e.pressure > 0 ? e.pressure : 0.85, 0.15, 1);
+            const r = eng.sculptOptsRef.radius * (eng.sculptOptsRef.pressureSize ? (0.55 + pressure01 * 0.45) : 1);
             eng.brushRing.visible = true;
             eng.brushRing.position.copy(p).addScaledVector(n, 0.01);
             eng.brushRing.lookAt(p.clone().add(n));
@@ -774,10 +866,20 @@ function AetherFormStudio() {
         const now = performance.now();
         if (now - eng.lastSculptAt < 16) return;
         eng.lastSculptAt = now;
-        applySculptStep(e.clientX, e.clientY);
+        applySculptStep(e.clientX, e.clientY, e.pressure);
         return;
       }
-      if (!eng.isDrawing || tMode !== 'draw') return;
+      if (!eng.isDrawing) return;
+      if (tMode === 'shape') {
+        const hit = getDrawHit(e.clientX, e.clientY);
+        const last = eng.currentShapePts[eng.currentShapePts.length - 1];
+        if (!last || hit.pt.distanceTo(new THREE.Vector3(last.x, last.y, last.z)) > 0.055) {
+          eng.currentShapePts.push({ x: hit.pt.x, y: hit.pt.y, z: hit.pt.z, p: e.pressure > 0 ? e.pressure : 0.85, nx: hit.normal.x, ny: hit.normal.y, nz: hit.normal.z });
+          rebuildPreview();
+        }
+        return;
+      }
+      if (tMode !== 'draw') return;
       const hit = getDrawHit(e.clientX, e.clientY);
       const stab = clamp(eng.drawOptsRef.stabilization || 0.35, 0, 0.9);
       eng.stabPos.lerp(hit.pt, 1 - stab * 0.78);
@@ -789,27 +891,86 @@ function AetherFormStudio() {
     };
 
     const onPointerUp = (e) => {
+      const wasTwoFingerTap = eng.activePointers.size >= 2
+        && eng.twoFingerTap
+        && !eng.twoFingerTap.moved
+        && performance.now() - eng.twoFingerTap.time < 900;
       eng.activePointers.delete(e.pointerId);
+      if (wasTwoFingerTap && eng.activePointers.size === 0) {
+        eng.twoFingerTap = null;
+        handleUndo();
+        controls.enabled = true;
+        return;
+      }
       if (eng.activePointers.size === 0) controls.enabled = true;
 
       if (eng.isSculpting) {
         eng.isSculpting = false;
-        const target = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
-        if (target?.isMesh && eng.sculptStartPos) {
-          const prev = eng.sculptStartPos;
-          const after = new Float32Array(target.geometry.attributes.position.array);
+        if (eng.sculptStartMap?.size) {
+          const afterMap = new Map();
+          eng.sculptStartMap.forEach((prev, mesh) => {
+            afterMap.set(mesh, new Float32Array(mesh.geometry.attributes.position.array));
+          });
           pushHistory({
-            undo: () => { if (target.geometry.attributes.position.array.length === prev.length) { target.geometry.attributes.position.array.set(prev); target.geometry.attributes.position.needsUpdate = true; target.geometry.computeVertexNormals(); } },
-            redo: () => { if (target.geometry.attributes.position.array.length === after.length) { target.geometry.attributes.position.array.set(after); target.geometry.attributes.position.needsUpdate = true; target.geometry.computeVertexNormals(); } },
+            undo: () => eng.sculptStartMap.forEach((prev, mesh) => {
+              if (mesh.geometry.attributes.position.array.length === prev.length) {
+                mesh.geometry.attributes.position.array.set(prev);
+                mesh.geometry.attributes.position.needsUpdate = true;
+                mesh.geometry.computeVertexNormals();
+              }
+            }),
+            redo: () => afterMap.forEach((after, mesh) => {
+              if (mesh.geometry.attributes.position.array.length === after.length) {
+                mesh.geometry.attributes.position.array.set(after);
+                mesh.geometry.attributes.position.needsUpdate = true;
+                mesh.geometry.computeVertexNormals();
+              }
+            }),
           });
         }
-        eng.sculptHash = null; eng.sculptStartPos = null;
+        eng.sculptHash = null; eng.sculptStartPos = null; eng.sculptStartMap = new Map();
         eng.sculptLastWorldPt = null;
         return;
       }
 
       if (!eng.isDrawing) return;
       eng.isDrawing = false;
+      if (eng.toolRef === 'shape') {
+        const pts = [...eng.currentShapePts];
+        eng.currentShapePts = [];
+        rebuildPreview();
+        if (pts.length >= 3) {
+          const geo = buildExtrudedShapeGeometry(pts, {
+            depth: eng.drawOptsRef.shapeDepth,
+            bevel: eng.drawOptsRef.shapeBevel,
+          });
+          if (geo) {
+            const id = uid('shape');
+            const mat = new THREE.MeshStandardMaterial({
+              color: eng.colorRef,
+              roughness: eng.roughRef,
+              metalness: eng.metalRef,
+              emissive: eng.emisRef > 0 ? eng.colorRef : '#000000',
+              emissiveIntensity: eng.emisRef,
+              transparent: eng.opacRef < 1,
+              opacity: eng.opacRef,
+              side: THREE.DoubleSide,
+            });
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            mesh.userData = { id, name: `${isRTL ? 'قالب مملوء' : 'Filled Shape'} ${eng.objectsMap.size + 1}`, kind: 'shape' };
+            eng.scene.add(mesh);
+            eng.objectsMap.set(id, mesh);
+            refreshSceneMeta();
+            pushHistory({
+              undo: () => { eng.scene.remove(mesh); eng.objectsMap.delete(id); },
+              redo: () => { eng.scene.add(mesh); eng.objectsMap.set(id, mesh); },
+            });
+          }
+        }
+        return;
+      }
       if (eng.currentPts.length >= 2) {
         const pts = [...eng.currentPts];
         eng.currentPts = [];
@@ -1214,6 +1375,18 @@ function AetherFormStudio() {
 
   const handleImportFiles = async (files) => {
     const eng = engineRef.current;
+    const normalizeImportedObject = (root) => {
+      if (!settings.autoNormalize || !root) return;
+      root.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(root);
+      const size = box.getSize(new THREE.Vector3());
+      if (!Number.isFinite(size.x) || size.lengthSq() < 1e-8) return;
+      const scale = 3.0 / Math.max(size.x, size.y, size.z, 0.001);
+      const center = box.getCenter(new THREE.Vector3());
+      root.position.sub(center).multiplyScalar(scale);
+      root.scale.multiplyScalar(scale);
+      root.updateMatrixWorld(true);
+    };
     for (const file of Array.from(files)) {
       const ext = file.name.split('.').pop().toLowerCase();
       try {
@@ -1268,7 +1441,16 @@ function AetherFormStudio() {
           }, undefined, (e) => { URL.revokeObjectURL(url); toast(e.message, 'error'); });
         } else if (ext === 'obj') {
           const { OBJLoader } = await import('three/examples/jsm/loaders/OBJLoader.js');
-          const obj = new OBJLoader().parse(await file.text());
+          let obj;
+          const mtlFile = Array.from(files).find((candidate) => candidate.name.toLowerCase().endsWith('.mtl'));
+          if (mtlFile) {
+            const { MTLLoader } = await import('three/examples/jsm/loaders/MTLLoader.js');
+            const mtl = new MTLLoader().parse(await mtlFile.text(), '');
+            mtl.preload();
+            obj = new OBJLoader().setMaterials(mtl).parse(await file.text());
+          } else {
+            obj = new OBJLoader().parse(await file.text());
+          }
           obj.traverse((child) => {
             if (!child.isMesh) return;
             if (child.geometry?.attributes?.position) {
@@ -1284,6 +1466,7 @@ function AetherFormStudio() {
           });
           const id = uid('imp');
           obj.userData = { id, name: file.name, kind: 'imported' };
+          normalizeImportedObject(obj);
           eng.scene.add(obj); eng.objectsMap.set(id, obj);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
         } else if (ext === 'stl') {
@@ -1293,6 +1476,7 @@ function AetherFormStudio() {
           smoothWeldedNormals(geo);
           const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: activeColor, roughness: 0.5, metalness: 0, side: THREE.DoubleSide }));
           const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported' };
+          normalizeImportedObject(mesh);
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
         } else if (ext === 'ply') {
@@ -1309,7 +1493,27 @@ function AetherFormStudio() {
             side: THREE.DoubleSide,
           }));
           const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported' };
+          normalizeImportedObject(mesh);
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
+          setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
+        } else if (ext === 'fbx') {
+          const { FBXLoader } = await import('three/examples/jsm/loaders/FBXLoader.js');
+          const obj = new FBXLoader().parse(await file.arrayBuffer(), '');
+          obj.traverse((child) => {
+            if (!child.isMesh) return;
+            child.geometry?.computeVertexNormals();
+            if (child.geometry?.attributes?.position) smoothWeldedNormals(child.geometry);
+            child.castShadow = true;
+            child.receiveShadow = true;
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            if (!child.material || mats.every((mat) => !mat)) {
+              child.material = new THREE.MeshStandardMaterial({ color: activeColor, roughness, metalness, side: THREE.DoubleSide });
+            }
+          });
+          const id = uid('imp');
+          obj.userData = { id, name: file.name, kind: 'imported' };
+          normalizeImportedObject(obj);
+          eng.scene.add(obj); eng.objectsMap.set(id, obj);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
         } else if (['png', 'jpg', 'jpeg', 'webp'].includes(ext)) {
           const tex = new THREE.TextureLoader().load(URL.createObjectURL(file));
@@ -1473,7 +1677,7 @@ function AetherFormStudio() {
 
   return (
     <div dir={isRTL ? 'rtl' : 'ltr'} className="relative w-full h-screen overflow-hidden select-none bg-[#0d0f14] text-slate-100" style={{ fontFamily: 'system-ui, sans-serif' }}>
-      <input ref={fileInputRef} type="file" multiple accept=".glb,.gltf,.obj,.stl,.ply,.png,.jpg,.jpeg,.webp,.json" onChange={(e) => e.target.files && handleImportFiles(e.target.files)} className="hidden" />
+      <input ref={fileInputRef} type="file" multiple accept=".glb,.gltf,.obj,.mtl,.fbx,.stl,.ply,.png,.jpg,.jpeg,.webp,.json" onChange={(e) => e.target.files && handleImportFiles(e.target.files)} className="hidden" />
 
       {/* FULL-BLEED 3D VIEWPORT */}
       <div ref={mountRef} className="absolute inset-0 w-full h-full" />
@@ -1554,6 +1758,7 @@ function AetherFormStudio() {
       <aside className={`absolute ${isRTL ? 'right-3' : 'left-3'} top-16 z-20 flex flex-col gap-1 p-1.5 rounded-xl border border-[#283044] bg-[#151922]/90 backdrop-blur-md shadow-xl`}>
         {[
           { id: 'draw', icon: PenTool, label: t.drawTool, tab: 'tool' },
+          { id: 'shape', icon: PaintBucket, label: t.shapeTool, tab: 'tool', accent: '#22d3ee' },
           { id: 'sculpt', icon: Hammer, label: t.sculptTool, tab: 'sculpt', accent: '#22d3ee' },
           { id: 'select', icon: MousePointer2, label: t.selectTool, tab: 'scene' },
           { id: 'bone', icon: Bone, label: t.boneTool, tab: 'bones', accent: '#a78bfa' },
@@ -1610,6 +1815,12 @@ function AetherFormStudio() {
                 <label className="block space-y-1"><div className="flex justify-between"><span>{t.thickness}</span><span>{drawOpts.radius.toFixed(3)}</span></div><input type="range" min="0.01" max="0.25" step="0.005" value={drawOpts.radius} onChange={(e) => setDrawOpts((o) => ({ ...o, radius: +e.target.value }))} className="w-full accent-[#4f8cff]" /></label>
                 <label className="block space-y-1"><div className="flex justify-between"><span>{t.depth}</span><span>{drawOpts.depth.toFixed(2)}</span></div><input type="range" min="0.15" max="2.0" step="0.05" value={drawOpts.depth} onChange={(e) => setDrawOpts((o) => ({ ...o, depth: +e.target.value }))} className="w-full accent-[#4f8cff]" /></label>
                 <label className="block space-y-1"><div className="flex justify-between"><span>{t.smoothing}</span><span>{Math.round(drawOpts.stabilization * 100)}%</span></div><input type="range" min="0" max="0.9" step="0.05" value={drawOpts.stabilization} onChange={(e) => setDrawOpts((o) => ({ ...o, stabilization: +e.target.value }))} className="w-full accent-[#4f8cff]" /></label>
+                {tool === 'shape' && (
+                  <div className="grid grid-cols-1 gap-2 pt-2 border-t border-[#283044]">
+                    <label className="block space-y-1"><div className="flex justify-between"><span>{t.shapeDepth}</span><span>{drawOpts.shapeDepth.toFixed(2)}</span></div><input type="range" min="0.05" max="2.5" step="0.05" value={drawOpts.shapeDepth} onChange={(e) => setDrawOpts((o) => ({ ...o, shapeDepth: +e.target.value }))} className="w-full accent-[#22d3ee]" /></label>
+                    <label className="block space-y-1"><div className="flex justify-between"><span>{t.shapeBevel}</span><span>{drawOpts.shapeBevel.toFixed(2)}</span></div><input type="range" min="0" max="0.2" step="0.01" value={drawOpts.shapeBevel} onChange={(e) => setDrawOpts((o) => ({ ...o, shapeBevel: +e.target.value }))} className="w-full accent-[#22d3ee]" /></label>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1633,6 +1844,10 @@ function AetherFormStudio() {
                   {[['smooth', t.falloffSmooth], ['linear', t.falloffLinear], ['sharp', t.falloffSharp], ['dome', t.falloffDome]].map(([id, label]) => (
                     <button key={id} onClick={() => setSculptOpts((o) => ({ ...o, falloff: id }))} className={`py-1.5 rounded border text-[10px] ${sculptOpts.falloff === id ? 'border-[#22d3ee] bg-[#22d3ee]/15 text-[#22d3ee]' : 'border-[#283044] bg-[#0d0f14]'}`}>{label}</button>
                   ))}
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 pt-2 border-t border-[#283044]">
+                  <label className="flex justify-between"><span>{t.pressureSize}</span><input type="checkbox" checked={sculptOpts.pressureSize} onChange={(e) => setSculptOpts((o) => ({ ...o, pressureSize: e.target.checked }))} /></label>
+                  <label className="flex justify-between"><span>{t.pressureStrength}</span><input type="checkbox" checked={sculptOpts.pressureStrength} onChange={(e) => setSculptOpts((o) => ({ ...o, pressureStrength: e.target.checked }))} /></label>
                 </div>
               </div>
             )}

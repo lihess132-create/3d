@@ -3,12 +3,29 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import {
   applyLocalLaplacian,
+  buildExtrudedShapeGeometry,
   computeCapsuleSkinWeights,
   getTriCount,
   repairMissingSkinWeights,
   smoothWeldedNormals,
   subdivideGeometry1x,
 } from './geometry.js';
+
+test('extruded outline shapes create a real 3D filled mesh', () => {
+  const geometry = buildExtrudedShapeGeometry([
+    { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 1 },
+    { x: 1, y: 0, z: 0, nx: 0, ny: 0, nz: 1 },
+    { x: 1, y: 1, z: 0, nx: 0, ny: 0, nz: 1 },
+    { x: 0, y: 1, z: 0, nx: 0, ny: 0, nz: 1 },
+  ], { depth: 0.35, bevel: 0.02 });
+
+  assert.ok(geometry);
+  assert.ok(getTriCount(geometry) > 2);
+  assert.ok(geometry.attributes.normal);
+  const box = geometry.boundingBox || geometry.computeBoundingBox();
+  assert.ok(geometry.boundingBox.max.z - geometry.boundingBox.min.z >= 0.34);
+  geometry.dispose();
+});
 
 test('local smoothing changes only vertices inside the brush radius', () => {
   const geometry = new THREE.BufferGeometry();

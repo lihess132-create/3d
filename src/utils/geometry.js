@@ -341,6 +341,63 @@ export function buildStrokeGeometry(rawPts, opts) {
   return g;
 }
 
+export function buildExtrudedShapeGeometry(rawPts, opts = {}) {
+  if (!Array.isArray(rawPts) || rawPts.length < 3) return null;
+
+  const points = rawPts.map((p) => new THREE.Vector3(p.x, p.y, p.z));
+  const anchor = points[0].clone();
+  const normal = new THREE.Vector3(
+    rawPts[0].nx || 0,
+    rawPts[0].ny || 1,
+    rawPts[0].nz || 0,
+  ).normalize();
+  if (!Number.isFinite(normal.x) || normal.lengthSq() < 1e-8) normal.set(0, 1, 0);
+
+  const ref = Math.abs(normal.y) < 0.9
+    ? new THREE.Vector3(0, 1, 0)
+    : new THREE.Vector3(1, 0, 0);
+  const u = new THREE.Vector3().crossVectors(normal, ref).normalize();
+  const v = new THREE.Vector3().crossVectors(normal, u).normalize();
+  const shapePoints = points.map((p) => new THREE.Vector2(p.clone().sub(anchor).dot(u), p.clone().sub(anchor).dot(v)));
+
+  let signedArea = 0;
+  for (let i = 0; i < shapePoints.length; i++) {
+    const a = shapePoints[i];
+    const b = shapePoints[(i + 1) % shapePoints.length];
+    signedArea += a.x * b.y - b.x * a.y;
+  }
+  if (signedArea < 0) shapePoints.reverse();
+
+  const shape = new THREE.Shape(shapePoints);
+  const depth = clamp(opts.depth ?? 0.35, 0.02, 2.5);
+  const bevel = clamp(opts.bevel ?? 0.02, 0, 0.2);
+  const extrude = new THREE.ExtrudeGeometry(shape, {
+    depth,
+    bevelEnabled: bevel > 0.001,
+    bevelSegments: bevel > 0.001 ? 2 : 1,
+    steps: 1,
+    bevelSize: bevel,
+    bevelThickness: Math.min(bevel, depth * 0.25),
+  });
+
+  const pos = extrude.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const world = anchor.clone()
+      .addScaledVector(u, x)
+      .addScaledVector(v, y)
+      .addScaledVector(normal, z);
+    pos.setXYZ(i, world.x, world.y, world.z);
+  }
+  extrude.attributes.position.needsUpdate = true;
+  extrude.computeVertexNormals();
+  extrude.computeBoundingBox();
+  extrude.computeBoundingSphere();
+  return extrude;
+}
+
 // ============================================================================
 // 5. SILHOUETTE-ADAPTIVE AUTO-RIG & CAPSULE-DISTANCE SKINNING
 // ============================================================================
