@@ -2355,7 +2355,7 @@ function AetherFormStudio() {
                     {isRTL ? 'تطبيق المعدّلات على الشبكة' : 'Apply Modifiers'}
                   </button>
                   <p className="text-[9px] leading-relaxed text-slate-500">
-                    {isRTL ? 'التقسيم محدود بمستويين، ويمنع النظام تجاوز حد المثلثات. تقليل المضلعات لا يدعم الشبكات المرتبطة بالعظام أو مفاتيح الشكل.' : 'Subdivision is limited to two levels and respects the triangle cap. Decimate is unavailable for skinned meshes and shape keys.'}
+                    {isRTL ? 'التقسيم هنا مثلثي بخوارزمية نقطة المنتصف ومحدود بمستويين. التماثل يعكس الشبكة كاملة دون قصّ أو لحام للمنتصف، والتنعيم لابلاسي. تقليل المضلعات لا يدعم الشبكات المرتبطة بالعظام أو مفاتيح الشكل.' : 'Subdivision uses midpoint triangle splitting (max 2 levels). Mirror reflects the full mesh without bisect/clipping; Smooth is Laplacian. Decimate does not support skinned meshes or shape keys.'}
                   </p>
                 </div>
               </div>
