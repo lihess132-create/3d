@@ -216,6 +216,57 @@ function AetherFormStudio() {
     setSaveStatus('unsaved');
   }, []);
 
+  const assignImportedColorLayers = useCallback((root) => {
+    if (!root) return;
+    const colorGroups = new Map();
+    root.traverse((child) => {
+      if (!child.isMesh) return;
+      const materials = Array.isArray(child.material) ? child.material : [child.material];
+      let colorHex = '#cbd5e1';
+      let colorName = '';
+      for (const mat of materials) {
+        if (!mat) continue;
+        if (mat.color?.isColor) {
+          colorHex = `#${mat.color.getHexString()}`;
+          colorName = mat.name || '';
+          break;
+        }
+        if (mat.name) { colorName = mat.name; break; }
+      }
+      if (!colorName && child.geometry?.attributes?.color) {
+        const col = child.geometry.attributes.color;
+        const c = new THREE.Color(col.getX(0), col.getY(0), col.getZ(0));
+        colorHex = `#${c.getHexString()}`;
+        colorName = 'Vertex Colors';
+      }
+      const key = colorName ? `${colorName}|${colorHex}` : colorHex;
+      if (!colorGroups.has(key)) {
+        colorGroups.set(key, {
+          key,
+          name: colorName || colorHex.toUpper(),
+          color: colorHex,
+          meshes: [],
+        });
+      }
+      colorGroups.get(key).meshes.push(child);
+    });
+
+    if (colorGroups.size <= 1) return;
+    setLayers((current) => {
+      const next = [...current];
+      colorGroups.forEach((group) => {
+        let layer = next.find((item) => item.importColorKey === group.key);
+        if (!layer) {
+          const id = uid('layer-color');
+          layer = { id, name: group.name || group.color.toUpperCase(), visible: true, locked: false, importColorKey: group.key, color: group.color };
+          next.push(layer);
+        }
+        group.meshes.forEach((mesh) => { mesh.userData.layerId = layer.id; });
+      });
+      return next;
+    });
+  }, []);
+
   const refreshBonesMeta = useCallback(() => {
     const arr = [];
     engineRef.current.bonesMap.forEach((b, id) => {
@@ -326,25 +377,50 @@ function AetherFormStudio() {
   const refreshOverlays = useCallback(() => {
     const eng = engineRef.current;
     if (!eng.scene) return;
-    if (eng.wireOverlay) { eng.scene.remove(eng.wireOverlay); eng.wireOverlay.geometry.dispose(); eng.wireOverlay.material.dispose(); eng.wireOverlay = null; }
+    if (eng.wireOverlay) {
+      eng.scene.remove(eng.wireOverlay);
+      eng.wireOverlay.traverse?.((child) => {
+        child.geometry?.dispose();
+        if (child.material) {
+          const mats = Array.isArray(child.material) ? child.material : [child.material];
+          mats.forEach((mat) => mat.dispose());
+        }
+      });
+      eng.wireOverlay = null;
+    }
     if (eng.cageOverlay) { eng.scene.remove(eng.cageOverlay); disposeMeshResources(eng.cageOverlay); eng.cageOverlay = null; }
 
     const root = selectedId ? eng.objectsMap.get(selectedId) : null;
-    let mesh = root?.isMesh ? root : null;
-    if (!mesh && root) root.traverse((child) => { if (!mesh && child.isMesh) mesh = child; });
-    if (!mesh) return;
+    const meshes = [];
+    if (root?.isMesh) meshes.push(root);
+    if (root) root.traverse((child) => { if (child.isMesh && child !== root) meshes.push(child); });
+    if (!meshes.length) return;
     if (topoOpts.wire || topoOpts.autoTris) {
-      const wg = new THREE.WireframeGeometry(mesh.geometry);
-      const wm = new THREE.LineBasicMaterial({ color: topoOpts.autoTris ? 0x22d3ee : 0xffffff, transparent: true, opacity: topoOpts.opacity });
-      const line = new THREE.LineSegments(wg, wm);
-      mesh.updateWorldMatrix(true, false);
-      line.applyMatrix4(mesh.matrixWorld);
-      eng.scene.add(line);
-      eng.wireOverlay = line;
+      const group = new THREE.Group();
+      group.userData.kind = 'topologyOverlay';
+      meshes.forEach((mesh) => {
+        if (!mesh.geometry?.attributes?.position) return;
+        const wg = new THREE.WireframeGeometry(mesh.geometry);
+        const wm = new THREE.LineBasicMaterial({
+          color: topoOpts.autoTris ? 0x22d3ee : 0xffffff,
+          transparent: true,
+          opacity: topoOpts.opacity,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const line = new THREE.LineSegments(wg, wm);
+        line.renderOrder = 998;
+        line.applyMatrix4(mesh.matrixWorld);
+        group.add(line);
+      });
+      eng.scene.add(group);
+      eng.wireOverlay = group;
     }
     if (topoOpts.cage) {
-      const box = new THREE.Box3().setFromObject(mesh);
+      const box = new THREE.Box3().setFromObject(root);
       const helper = new THREE.Box3Helper(box, 0x4f8cff);
+      helper.material.transparent = true;
+      helper.material.opacity = clamp(topoOpts.opacity, 0.15, 1);
       eng.scene.add(helper);
       eng.cageOverlay = helper;
     }
@@ -576,6 +652,9 @@ function AetherFormStudio() {
         const pos = geo.attributes.position;
         const tc = getTriCount(geo);
         const del = [];
+        const worldScale = new THREE.Vector3();
+        target.matrixWorld.decompose(new THREE.Vector3(), new THREE.Quaternion(), worldScale);
+        const localRadius = radius / Math.max(worldScale.x, worldScale.y, worldScale.z, 0.001);
         for (let fi = 0; fi < tc; fi++) {
           const i0 = geo.index ? geo.index.getX(fi * 3) : fi * 3;
           const i1 = geo.index ? geo.index.getX(fi * 3 + 1) : i0 + 1;
@@ -583,7 +662,7 @@ function AetherFormStudio() {
           const cxTri = (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
           const cyTri = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
           const czTri = (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
-          if (localPt.distanceTo(new THREE.Vector3(cxTri, cyTri, czTri)) < radius) del.push(fi);
+          if (localPt.distanceTo(new THREE.Vector3(cxTri, cyTri, czTri)) < localRadius) del.push(fi);
         }
         if (del.length) {
           const next = safeDeleteTriangles(geo, del);
@@ -622,6 +701,10 @@ function AetherFormStudio() {
       const geo = target.geometry;
       const pos = geo.attributes.position;
       const invM = new THREE.Matrix4().copy(target.matrixWorld).invert();
+      const worldScale = new THREE.Vector3();
+      target.matrixWorld.decompose(new THREE.Vector3(), new THREE.Quaternion(), worldScale);
+      const localRadius = radius / Math.max(worldScale.x, worldScale.y, worldScale.z, 0.001);
+      const safeStrength = clamp(strength, 0.005, 0.18);
       const applyCenter = (wCenter, wNorm, isMirrored) => {
         const lCenter = wCenter.clone().applyMatrix4(invM);
         const lNorm = wNorm.clone().transformDirection(invM).normalize();
@@ -630,7 +713,7 @@ function AetherFormStudio() {
         void isMirrored;
 
         if (mode === 'smooth') {
-          applyLocalLaplacian(geo, lCenter, radius, clamp(strength * 2.5, 0.05, 0.5), falloff);
+          applyLocalLaplacian(geo, lCenter, localRadius, clamp(safeStrength * 3.5, 0.08, 0.42), falloff);
           return;
         }
         const grabDelta = mode === 'grab' && eng.sculptLastWorldPt
@@ -640,19 +723,19 @@ function AetherFormStudio() {
           const idx0 = indices[0];
           const v = new THREE.Vector3(pos.getX(idx0), pos.getY(idx0), pos.getZ(idx0));
           const d = v.distanceTo(lCenter);
-          if (d >= radius) return;
-          const w = evalFalloff(d, radius, falloff);
+          if (d >= localRadius) return;
+          const w = evalFalloff(d, localRadius, falloff);
           if (mode === 'flatten') {
             const distPlane = v.clone().sub(lCenter).dot(lNorm);
             v.addScaledVector(lNorm, -distPlane * w * 0.4);
           } else if (mode === 'grab' && grabDelta) {
-            v.addScaledVector(grabDelta, w * clamp(strength * 4, 0.2, 1));
+            v.addScaledVector(grabDelta, w * clamp(safeStrength * 4, 0.2, 1));
           } else if (mode === 'inflate') {
-            v.addScaledVector(lNorm, strength * w);
+            v.addScaledVector(lNorm, safeStrength * w);
           } else if (mode === 'crease') {
-            v.addScaledVector(lNorm, -strength * w * 1.25);
+            v.addScaledVector(lNorm, -safeStrength * w * 1.25);
           } else {
-            v.addScaledVector(lNorm, dirSign * strength * w);
+            v.addScaledVector(lNorm, dirSign * safeStrength * w);
           }
           for (const idx of indices) pos.setXYZ(idx, v.x, v.y, v.z);
         });
@@ -1210,9 +1293,17 @@ function AetherFormStudio() {
     const eng = engineRef.current;
     eng.objectsMap.forEach((object) => {
       const layerId = object.userData?.layerId;
-      if (!layerId) return;
-      const layer = layers.find((item) => item.id === layerId);
-      if (layer) object.visible = layer.visible;
+      if (layerId) {
+        const rootLayer = layers.find((item) => item.id === layerId);
+        if (rootLayer) object.visible = rootLayer.visible;
+      }
+      object.traverse((child) => {
+        if (child === object) return;
+        const childLayerId = child.userData?.layerId;
+        if (!childLayerId) return;
+        const childLayer = layers.find((item) => item.id === childLayerId);
+        if (childLayer) child.visible = childLayer.visible;
+      });
     });
     refreshSceneMeta();
   }, [layers, refreshSceneMeta]);
@@ -1524,6 +1615,7 @@ function AetherFormStudio() {
             });
             const id = uid('imp');
             importedRoot.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
+            assignImportedColorLayers(importedRoot);
             importedRoot.traverse((c) => {
               if (c.isBone) registerBoneVisual(c, uid('bone'));
             });
@@ -1564,6 +1656,7 @@ function AetherFormStudio() {
           });
           const id = uid('imp');
           obj.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
+          assignImportedColorLayers(obj);
           normalizeImportedObject(obj);
           eng.scene.add(obj); eng.objectsMap.set(id, obj);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
@@ -1574,6 +1667,7 @@ function AetherFormStudio() {
           smoothWeldedNormals(geo);
           const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: activeColor, roughness: 0.5, metalness: 0, side: THREE.DoubleSide }));
           const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
+          assignImportedColorLayers(mesh);
           normalizeImportedObject(mesh);
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
@@ -1591,6 +1685,7 @@ function AetherFormStudio() {
             side: THREE.DoubleSide,
           }));
           const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
+          assignImportedColorLayers(mesh);
           normalizeImportedObject(mesh);
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
@@ -1610,6 +1705,7 @@ function AetherFormStudio() {
           });
           const id = uid('imp');
           obj.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
+          assignImportedColorLayers(obj);
           normalizeImportedObject(obj);
           eng.scene.add(obj); eng.objectsMap.set(id, obj);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
