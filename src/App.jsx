@@ -69,6 +69,9 @@ function AetherFormStudio() {
   const [mirror, setMirror] = useState({ x: true, y: false, z: false, offset: 0, showPlane: false });
   const [envPreset, setEnvPreset] = useState('studio');
   const [isOrtho, setIsOrtho] = useState(false);
+  const [importProgress, setImportProgress] = useState(null);
+  const [layers, setLayers] = useState([{ id: 'layer-main', name: 'Sketch', visible: true, locked: false }, { id: 'layer-sculpt', name: 'Sculpt', visible: true, locked: false }]);
+  const [activeLayerId, setActiveLayerId] = useState('layer-sculpt');
 
   // Draw-to-3D parameters
   const [drawOpts, setDrawOpts] = useState({
@@ -151,6 +154,7 @@ function AetherFormStudio() {
     colorRef: '#4f8cff', metalRef: 0.1, roughRef: 0.45, emisRef: 0, opacRef: 1,
     selectedIdRef: null, selectedBoneIdRef: null, settingsRef: settings,
     isPlayingRef: false, keyframesRef: [], animDurationRef: 2.0,
+    activeLayerIdRef: 'layer-sculpt', layersRef: [{ id: 'layer-main', visible: true, locked: false }, { id: 'layer-sculpt', visible: true, locked: false }],
   });
 
   useEffect(() => { engineRef.current.toolRef = tool; }, [tool]);
@@ -170,6 +174,10 @@ function AetherFormStudio() {
   useEffect(() => { engineRef.current.isPlayingRef = isPlaying; }, [isPlaying]);
   useEffect(() => { engineRef.current.keyframesRef = keyframes; }, [keyframes]);
   useEffect(() => { engineRef.current.animDurationRef = animDuration; }, [animDuration]);
+  useEffect(() => {
+    engineRef.current.activeLayerIdRef = activeLayerId;
+    engineRef.current.layersRef = layers;
+  }, [activeLayerId, layers]);
 
   const logError = useCallback((msg) => {
     setDiagnostics((d) => [{ id: uid('err'), time: new Date().toLocaleTimeString(), msg }, ...d.slice(0, 19)]);
@@ -321,8 +329,10 @@ function AetherFormStudio() {
     if (eng.wireOverlay) { eng.scene.remove(eng.wireOverlay); eng.wireOverlay.geometry.dispose(); eng.wireOverlay.material.dispose(); eng.wireOverlay = null; }
     if (eng.cageOverlay) { eng.scene.remove(eng.cageOverlay); disposeMeshResources(eng.cageOverlay); eng.cageOverlay = null; }
 
-    const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
-    if (!mesh || !mesh.isMesh) return;
+    const root = selectedId ? eng.objectsMap.get(selectedId) : null;
+    let mesh = root?.isMesh ? root : null;
+    if (!mesh && root) root.traverse((child) => { if (!mesh && child.isMesh) mesh = child; });
+    if (!mesh) return;
     if (topoOpts.wire || topoOpts.autoTris) {
       const wg = new THREE.WireframeGeometry(mesh.geometry);
       const wm = new THREE.LineBasicMaterial({ color: topoOpts.autoTris ? 0x22d3ee : 0xffffff, transparent: true, opacity: topoOpts.opacity });
@@ -665,6 +675,17 @@ function AetherFormStudio() {
         c.geometry?.dispose(); c.material?.dispose();
         eng.previewGroup.remove(c);
       }
+      if (eng.toolRef === 'sketch') {
+        if (eng.currentPts.length < 2) return;
+        const pts = eng.currentPts.map((p) => new THREE.Vector3(p.x, p.y, p.z));
+        const line = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(pts),
+          new THREE.LineBasicMaterial({ color: eng.colorRef, transparent: true, opacity: 0.95, depthTest: false }),
+        );
+        line.renderOrder = 1000;
+        eng.previewGroup.add(line);
+        return;
+      }
       if (eng.toolRef === 'shape') {
         if (eng.currentShapePts.length < 2) return;
         if (eng.currentShapePts.length >= 3) {
@@ -722,7 +743,25 @@ function AetherFormStudio() {
       if (e.button !== 0 || e.altKey) return;
 
       const tMode = eng.toolRef;
-      if (tMode === 'draw') {
+      if (tMode === 'sketch') {
+        const activeLayer = eng.layersRef.find((layer) => layer.id === eng.activeLayerIdRef);
+        if (activeLayer?.locked) { toast(isRTL ? 'الطبقة مقفلة' : 'Layer is locked', 'warning'); return; }
+      }
+      if (tMode === 'sculpt' || tMode === 'draw' || tMode === 'shape') {
+        const selected = eng.selectedIdRef ? eng.objectsMap.get(eng.selectedIdRef) : null;
+        const selectedLayer = selected?.userData?.layerId
+          ? eng.layersRef.find((layer) => layer.id === selected.userData.layerId)
+          : null;
+        if (selectedLayer?.locked) { toast(isRTL ? 'الطبقة مقفلة' : 'Layer is locked', 'warning'); return; }
+      }
+      if (tMode === 'sketch') {
+        controls.enabled = false;
+        const hit = getDrawHit(e.clientX, e.clientY);
+        eng.isDrawing = true;
+        eng.stabPos = hit.pt.clone();
+        eng.currentPts = [{ x: hit.pt.x, y: hit.pt.y, z: hit.pt.z, p: e.pressure > 0 ? e.pressure : 0.85, nx: hit.normal.x, ny: hit.normal.y, nz: hit.normal.z }];
+        setHasInteracted(true);
+      } else if (tMode === 'draw') {
         controls.enabled = false;
         const hit = getDrawHit(e.clientX, e.clientY);
         eng.isDrawing = true;
@@ -870,6 +909,17 @@ function AetherFormStudio() {
         return;
       }
       if (!eng.isDrawing) return;
+      if (tMode === 'sketch') {
+        const hit = getDrawHit(e.clientX, e.clientY);
+        const stab = clamp(eng.drawOptsRef.stabilization || 0.35, 0, 0.9);
+        eng.stabPos.lerp(hit.pt, 1 - stab * 0.78);
+        const last = eng.currentPts[eng.currentPts.length - 1];
+        if (eng.stabPos.distanceTo(new THREE.Vector3(last.x, last.y, last.z)) > 0.018) {
+          eng.currentPts.push({ x: eng.stabPos.x, y: eng.stabPos.y, z: eng.stabPos.z, p: e.pressure > 0 ? e.pressure : 0.85, nx: hit.normal.x, ny: hit.normal.y, nz: hit.normal.z });
+          rebuildPreview();
+        }
+        return;
+      }
       if (tMode === 'shape') {
         const hit = getDrawHit(e.clientX, e.clientY);
         const last = eng.currentShapePts[eng.currentShapePts.length - 1];
@@ -935,6 +985,27 @@ function AetherFormStudio() {
 
       if (!eng.isDrawing) return;
       eng.isDrawing = false;
+      if (eng.toolRef === 'sketch') {
+        const pts = [...eng.currentPts];
+        eng.currentPts = [];
+        rebuildPreview();
+        if (pts.length >= 2) {
+          const id = uid('sketch');
+          const geo = new THREE.BufferGeometry().setFromPoints(pts.map((p) => new THREE.Vector3(p.x, p.y, p.z)));
+          const mat = new THREE.LineBasicMaterial({ color: eng.colorRef, transparent: eng.opacRef < 1, opacity: eng.opacRef, depthTest: false });
+          const line = new THREE.Line(geo, mat);
+          line.renderOrder = 50;
+          line.userData = { id, name: `${isRTL ? 'سكتش' : 'Sketch'} ${eng.objectsMap.size + 1}`, kind: 'sketch', layerId: activeLayerId };
+          eng.scene.add(line);
+          eng.objectsMap.set(id, line);
+          refreshSceneMeta();
+          pushHistory({
+            undo: () => { eng.scene.remove(line); eng.objectsMap.delete(id); },
+            redo: () => { eng.scene.add(line); eng.objectsMap.set(id, line); },
+          });
+        }
+        return;
+      }
       if (eng.toolRef === 'shape') {
         const pts = [...eng.currentShapePts];
         eng.currentShapePts = [];
@@ -959,7 +1030,7 @@ function AetherFormStudio() {
             const mesh = new THREE.Mesh(geo, mat);
             mesh.castShadow = true;
             mesh.receiveShadow = true;
-            mesh.userData = { id, name: `${isRTL ? 'قالب مملوء' : 'Filled Shape'} ${eng.objectsMap.size + 1}`, kind: 'shape' };
+            mesh.userData = { id, name: `${isRTL ? 'قالب مملوء' : 'Filled Shape'} ${eng.objectsMap.size + 1}`, kind: 'shape', layerId: activeLayerId };
             eng.scene.add(mesh);
             eng.objectsMap.set(id, mesh);
             refreshSceneMeta();
@@ -986,7 +1057,7 @@ function AetherFormStudio() {
           });
           const mesh = new THREE.Mesh(geo, mat);
           mesh.castShadow = true; mesh.receiveShadow = true;
-          mesh.userData = { id, name: `${isRTL ? 'خط' : 'Stroke'} ${eng.objectsMap.size + 1}`, kind: 'stroke' };
+          mesh.userData = { id, name: `${isRTL ? 'خط' : 'Stroke'} ${eng.objectsMap.size + 1}`, kind: 'stroke', layerId: activeLayerId };
           eng.scene.add(mesh);
           eng.objectsMap.set(id, mesh);
           created.push({ id, mesh });
@@ -1111,7 +1182,6 @@ function AetherFormStudio() {
     const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
     if (!mesh) return;
     mesh.traverse((child) => {
-      if (!child.isMesh) return;
       const materials = Array.isArray(child.material) ? child.material : [child.material];
       materials.forEach((mat) => {
         if (!mat) return;
@@ -1126,7 +1196,7 @@ function AetherFormStudio() {
         mat.needsUpdate = true;
       });
     });
-  }, [activeColor, metalness, roughness, emissiveInt, opacity, selectedId]);
+  }, [activeColor, metalness, roughness, emissiveInt, opacity]);
 
   useEffect(() => {
     const eng = engineRef.current;
@@ -1135,6 +1205,17 @@ function AetherFormStudio() {
       eng.mirrorPlane.position.x = mirror.offset || 0;
     }
   }, [mirror]);
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    eng.objectsMap.forEach((object) => {
+      const layerId = object.userData?.layerId;
+      if (!layerId) return;
+      const layer = layers.find((item) => item.id === layerId);
+      if (layer) object.visible = layer.visible;
+    });
+    refreshSceneMeta();
+  }, [layers, refreshSceneMeta]);
 
   useEffect(() => {
     const eng = engineRef.current;
@@ -1173,7 +1254,7 @@ function AetherFormStudio() {
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(0, 1.0, 0);
     mesh.castShadow = true; mesh.receiveShadow = true;
-    mesh.userData = { id, name: t.shapes[type] || type, kind: 'primitive' };
+    mesh.userData = { id, name: t.shapes[type] || type, kind: 'primitive', layerId: activeLayerId };
     eng.scene.add(mesh);
     eng.objectsMap.set(id, mesh);
     setSelectedId(id); setHasInteracted(true); setShowShapeMenu(false);
@@ -1182,7 +1263,9 @@ function AetherFormStudio() {
 
   const handleSubdivideSelected = (deep = false) => {
     const eng = engineRef.current;
-    const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
+    const root = selectedId ? eng.objectsMap.get(selectedId) : null;
+    let mesh = root?.isMesh ? root : null;
+    if (!mesh && root) root.traverse((child) => { if (!mesh && child.isMesh) mesh = child; });
     if (!mesh?.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
     let g = subdivideGeometry1x(mesh.geometry, topoOpts.smoothFactor);
     if (!g) { toast(t.triCapWarn, 'error'); return; }
@@ -1197,7 +1280,9 @@ function AetherFormStudio() {
 
   const handleIncreaseDensityToTarget = () => {
     const eng = engineRef.current;
-    const mesh = selectedId ? eng.objectsMap.get(selectedId) : null;
+    const root = selectedId ? eng.objectsMap.get(selectedId) : null;
+    let mesh = root?.isMesh ? root : null;
+    if (!mesh && root) root.traverse((child) => { if (!mesh && child.isMesh) mesh = child; });
     if (!mesh?.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
     const target = clamp(Math.round(triangleTarget), 1000, HARD_TRI_CAP);
     let g = mesh.geometry;
@@ -1393,29 +1478,36 @@ function AetherFormStudio() {
         if (ext === 'glb' || ext === 'gltf') {
           const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js');
           const url = URL.createObjectURL(file);
-          new GLTFLoader().load(url, (gltf) => {
+          setImportProgress({ name: file.name, progress: 0 });
+          try {
+            const gltf = await new GLTFLoader().loadAsync(url, (event) => {
+              if (event.total) setImportProgress({ name: file.name, progress: Math.round((event.loaded / event.total) * 100) });
+            });
             URL.revokeObjectURL(url);
             const root = gltf.scene;
             if (settings.autoNormalize) {
               const box = new THREE.Box3().setFromObject(root);
               const size = box.getSize(new THREE.Vector3());
-              const s = 3.0 / Math.max(size.x, size.y, size.z, 0.001);
-              const normalizedRoot = new THREE.Group();
-              normalizedRoot.add(root);
-              normalizedRoot.scale.setScalar(s);
-              normalizedRoot.position.copy(box.getCenter(new THREE.Vector3()).multiplyScalar(-s));
-              normalizedRoot.updateMatrixWorld(true);
-              gltf.scene = normalizedRoot;
+              if (Number.isFinite(size.x) && size.lengthSq() > 1e-8) {
+                const s = 3.0 / Math.max(size.x, size.y, size.z, 0.001);
+                const center = box.getCenter(new THREE.Vector3());
+                root.position.sub(center).multiplyScalar(s);
+                root.scale.multiplyScalar(s);
+                root.updateMatrixWorld(true);
+              }
             }
             const importedRoot = gltf.scene;
             importedRoot.traverse((child) => {
               if (!child.isMesh) return;
-              if (child.geometry?.attributes?.position) {
+              const triCount = child.geometry ? getTriCount(child.geometry) : 0;
+              if (child.geometry?.attributes?.position && triCount <= 300000) {
                 child.geometry.computeVertexNormals();
-                smoothWeldedNormals(child.geometry);
+                if (triCount <= 120000) smoothWeldedNormals(child.geometry);
+                else if (child.geometry.attributes.normal) child.geometry.attributes.normal.needsUpdate = true;
               }
-              child.castShadow = true;
-              child.receiveShadow = true;
+              child.castShadow = triCount <= 120000;
+              child.receiveShadow = triCount <= 120000;
+              child.frustumCulled = true;
               const materials = Array.isArray(child.material) ? child.material : [child.material];
               materials.forEach((mat) => {
                 if (!mat) return;
@@ -1426,11 +1518,12 @@ function AetherFormStudio() {
                   mat.map.needsUpdate = true;
                 }
               });
-              if (!child.material) child.material = new THREE.MeshStandardMaterial({ color: activeColor, roughness, metalness });
-              if (child.geometry?.attributes?.position) child.geometry.computeBoundingSphere();
+              if (!child.material) child.material = new THREE.MeshStandardMaterial({ color: '#b8bec8', roughness, metalness });
+              child.geometry?.computeBoundingBox();
+              child.geometry?.computeBoundingSphere();
             });
             const id = uid('imp');
-            importedRoot.userData = { id, name: file.name, kind: 'imported' };
+            importedRoot.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
             importedRoot.traverse((c) => {
               if (c.isBone) registerBoneVisual(c, uid('bone'));
             });
@@ -1438,7 +1531,12 @@ function AetherFormStudio() {
             setSelectedId(id); setHasInteracted(true);
             refreshSceneMeta(); refreshBonesMeta();
             toast(`${isRTL ? 'تم استيراد' : 'Imported'} ${file.name}`, 'success');
-          }, undefined, (e) => { URL.revokeObjectURL(url); toast(e.message, 'error'); });
+          } catch (error) {
+            URL.revokeObjectURL(url);
+            toast(error.message, 'error');
+          } finally {
+            setImportProgress(null);
+          }
         } else if (ext === 'obj') {
           const { OBJLoader } = await import('three/examples/jsm/loaders/OBJLoader.js');
           let obj;
@@ -1465,7 +1563,7 @@ function AetherFormStudio() {
             child.receiveShadow = true;
           });
           const id = uid('imp');
-          obj.userData = { id, name: file.name, kind: 'imported' };
+          obj.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
           normalizeImportedObject(obj);
           eng.scene.add(obj); eng.objectsMap.set(id, obj);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
@@ -1475,7 +1573,7 @@ function AetherFormStudio() {
           geo.computeVertexNormals();
           smoothWeldedNormals(geo);
           const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: activeColor, roughness: 0.5, metalness: 0, side: THREE.DoubleSide }));
-          const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported' };
+          const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
           normalizeImportedObject(mesh);
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
@@ -1492,7 +1590,7 @@ function AetherFormStudio() {
             metalness,
             side: THREE.DoubleSide,
           }));
-          const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported' };
+          const id = uid('imp'); mesh.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
           normalizeImportedObject(mesh);
           eng.scene.add(mesh); eng.objectsMap.set(id, mesh);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
@@ -1511,7 +1609,7 @@ function AetherFormStudio() {
             }
           });
           const id = uid('imp');
-          obj.userData = { id, name: file.name, kind: 'imported' };
+          obj.userData = { id, name: file.name, kind: 'imported', layerId: activeLayerId };
           normalizeImportedObject(obj);
           eng.scene.add(obj); eng.objectsMap.set(id, obj);
           setSelectedId(id); setHasInteracted(true); refreshSceneMeta();
@@ -1519,7 +1617,7 @@ function AetherFormStudio() {
           const tex = new THREE.TextureLoader().load(URL.createObjectURL(file));
           tex.colorSpace = THREE.SRGBColorSpace;
           const plane = new THREE.Mesh(new THREE.PlaneGeometry(3, 3), new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.85, side: THREE.DoubleSide }));
-          const id = uid('ref'); plane.position.set(0, 1.5, -1.5); plane.userData = { id, name: file.name, kind: 'ref' };
+          const id = uid('ref'); plane.position.set(0, 1.5, -1.5); plane.userData = { id, name: file.name, kind: 'ref', layerId: activeLayerId };
           eng.scene.add(plane); eng.objectsMap.set(id, plane);
           setHasInteracted(true); refreshSceneMeta();
         }
@@ -1682,6 +1780,13 @@ function AetherFormStudio() {
       {/* FULL-BLEED 3D VIEWPORT */}
       <div ref={mountRef} className="absolute inset-0 w-full h-full" />
 
+      {importProgress && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-30 w-72 rounded-xl border border-[#283044] bg-[#151922]/95 px-3 py-2 shadow-2xl">
+          <div className="flex justify-between gap-2 text-[10px]"><span className="truncate">{importProgress.name}</span><span>{importProgress.progress}%</span></div>
+          <div className="mt-1 h-1 overflow-hidden rounded bg-[#283044]"><div className="h-full bg-[#22d3ee] transition-all" style={{ width: `${importProgress.progress}%` }} /></div>
+        </div>
+      )}
+
       {/* EMPTY STATE HINT */}
       {!hasInteracted && objectsMeta.length === 0 && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
@@ -1758,6 +1863,7 @@ function AetherFormStudio() {
       <aside className={`absolute ${isRTL ? 'right-3' : 'left-3'} top-16 z-20 flex flex-col gap-1 p-1.5 rounded-xl border border-[#283044] bg-[#151922]/90 backdrop-blur-md shadow-xl`}>
         {[
           { id: 'draw', icon: PenTool, label: t.drawTool, tab: 'tool' },
+          { id: 'sketch', icon: PenTool, label: isRTL ? 'رسم سكتش طبيعي على ورقة' : 'Natural Sketch Layer', tab: 'tool', accent: '#e6b89c' },
           { id: 'shape', icon: PaintBucket, label: t.shapeTool, tab: 'tool', accent: '#22d3ee' },
           { id: 'sculpt', icon: Hammer, label: t.sculptTool, tab: 'sculpt', accent: '#22d3ee' },
           { id: 'select', icon: MousePointer2, label: t.selectTool, tab: 'scene' },
@@ -1945,6 +2051,25 @@ function AetherFormStudio() {
             {/* SCENE OUTLINER */}
             {rightTab === 'scene' && (
               <div className="space-y-1.5">
+                <div className="flex items-center justify-between pb-2 border-b border-[#283044]">
+                  <span className="font-bold">{isRTL ? 'الطبقات' : 'Layers'}</span>
+                  <button onClick={() => {
+                    const id = uid('layer');
+                    setLayers((p) => [...p, { id, name: `${isRTL ? 'طبقة' : 'Layer'} ${p.length + 1}`, visible: true, locked: false }]);
+                    setActiveLayerId(id);
+                  }} className="flex items-center gap-1 px-2 py-1 rounded border border-[#4f8cff]/40 text-[#4f8cff]"><Plus className="w-3 h-3" />{isRTL ? 'جديد' : 'New'}</button>
+                </div>
+                {layers.map((layer) => (
+                  <div key={layer.id} className={`flex items-center gap-1 px-2 py-1.5 rounded border ${activeLayerId === layer.id ? 'border-[#4f8cff] bg-[#4f8cff]/10' : 'border-[#283044] bg-[#0d0f14]'}`}>
+                    <button onClick={() => setActiveLayerId(layer.id)} className="flex-1 text-right truncate">{layer.name}</button>
+                    <button onClick={() => setLayers((p) => p.map((l) => l.id === layer.id ? { ...l, visible: !l.visible } : l))} title={isRTL ? 'إظهار / إخفاء' : 'Show / hide'}>
+                      {layer.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    </button>
+                    <button onClick={() => setLayers((p) => p.map((l) => l.id === layer.id ? { ...l, locked: !l.locked } : l))} title={isRTL ? 'قفل / فك القفل' : 'Lock / unlock'} className={layer.locked ? 'text-amber-300' : 'text-slate-500'}>
+                      <ShieldAlert className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
                 {objectsMeta.map((o) => (
                   <div key={o.id} onClick={() => setSelectedId(o.id)} className={`flex items-center justify-between px-2 py-1.5 rounded border cursor-pointer ${selectedId === o.id ? 'border-[#4f8cff] bg-[#4f8cff]/15' : 'border-[#283044] bg-[#0d0f14]'}`}>
                     <div className="min-w-0"><div className="truncate font-medium">{o.name}</div><div className="text-[9px] text-slate-500">{o.tris} tris {o.isSkinned ? '• Rigged' : ''}</div></div>
