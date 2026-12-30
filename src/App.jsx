@@ -144,6 +144,7 @@ function AetherFormStudio() {
     currentPts: [], currentShapePts: [], stabPos: null,
     twoFingerTap: null,
     sculptHash: null, sculptTarget: null, sculptStartPos: null, sculptStartMap: new Map(), sculptGrabOrigin: null, sculptGrabPlane: null,
+    sculptGeometryStartMap: new Map(),
     undoStack: [], redoStack: [],
     playTime: 0,
     lastSculptAt: 0,
@@ -278,7 +279,8 @@ function AetherFormStudio() {
   const pushHistory = useCallback((cmd) => {
     const eng = engineRef.current;
     eng.undoStack.push(cmd);
-    if (eng.undoStack.length > 30) eng.undoStack.shift();
+    if (eng.undoStack.length > 30) eng.undoStack.shift()?.dispose?.();
+    eng.redoStack.forEach((entry) => entry.dispose?.());
     eng.redoStack = [];
     setHistoryInfo({ canUndo: true, canRedo: false });
     setSaveStatus('unsaved');
@@ -666,9 +668,9 @@ function AetherFormStudio() {
         }
         if (del.length) {
           const next = safeDeleteTriangles(geo, del);
-          target.geometry.dispose();
+          const beforeGeometry = eng.sculptGeometryStartMap.get(target);
+          if (geo !== beforeGeometry) geo.dispose();
           target.geometry = next;
-          refreshSceneMeta();
         }
         return;
       }
@@ -877,6 +879,9 @@ function AetherFormStudio() {
             eng.sculptStartMap.set(child, new Float32Array(child.geometry.attributes.position.array));
           }
         });
+        eng.sculptGeometryStartMap = eng.sculptModeRef === 'erase'
+          ? new Map(Array.from(eng.sculptStartMap.keys(), (child) => [child, child.geometry]))
+          : new Map();
         eng.sculptLastWorldPt = null;
         applySculptStep(e.clientX, e.clientY, e.pressure);
       } else if (tMode === 'select' || tMode === 'pose') {
@@ -1039,6 +1044,35 @@ function AetherFormStudio() {
 
       if (eng.isSculpting) {
         eng.isSculpting = false;
+        if (eng.sculptModeRef === 'erase' && eng.sculptGeometryStartMap.size) {
+          const beforeMap = eng.sculptGeometryStartMap;
+          const afterMap = new Map();
+          beforeMap.forEach((before, mesh) => {
+            if (mesh.geometry !== before) afterMap.set(mesh, mesh.geometry);
+          });
+          if (afterMap.size) {
+            pushHistory({
+              undo: () => beforeMap.forEach((geometry, mesh) => { mesh.geometry = geometry; }),
+              redo: () => afterMap.forEach((geometry, mesh) => { mesh.geometry = geometry; }),
+              dispose: () => {
+                const liveGeometries = new Set();
+                eng.objectsMap.forEach((root) => root.traverse((child) => {
+                  if (child.isMesh && child.geometry) liveGeometries.add(child.geometry);
+                }));
+                new Set([...beforeMap.values(), ...afterMap.values()]).forEach((geometry) => {
+                  if (!liveGeometries.has(geometry)) geometry.dispose();
+                });
+              },
+            });
+          }
+          eng.sculptGeometryStartMap = new Map();
+          eng.sculptStartMap = new Map();
+          eng.sculptHash = null;
+          eng.sculptStartPos = null;
+          eng.sculptLastWorldPt = null;
+          refreshSceneMeta();
+          return;
+        }
         if (eng.sculptStartMap?.size) {
           const afterMap = new Map();
           eng.sculptStartMap.forEach((prev, mesh) => {
@@ -1062,6 +1096,7 @@ function AetherFormStudio() {
           });
         }
         eng.sculptHash = null; eng.sculptStartPos = null; eng.sculptStartMap = new Map();
+        eng.sculptGeometryStartMap = new Map();
         eng.sculptLastWorldPt = null;
         return;
       }
@@ -1494,7 +1529,7 @@ function AetherFormStudio() {
     toast(isRTL ? 'تم حفظ لقطة الحركة' : 'Keyframe saved', 'success');
   };
 
-  const handleSaveProject = async () => {
+  const handleSaveProject = useCallback(async (notify = true) => {
     const eng = engineRef.current;
     if (!eng.scene) return;
     setSaveStatus('saving');
@@ -1535,12 +1570,22 @@ function AetherFormStudio() {
         selectedId,
       });
       setSaveStatus('saved');
-      toast(isRTL ? 'تم حفظ المشروع على هذا الجهاز' : 'Project saved on this device', 'success');
+      if (notify) toast(isRTL ? 'تم حفظ المشروع على هذا الجهاز' : 'Project saved on this device', 'success');
     } catch (error) {
       setSaveStatus('unsaved');
       toast(error.message, 'error');
     }
-  };
+  }, [isRTL, keyframes, selectedId, toast]);
+
+  useEffect(() => {
+    if (saveStatus !== 'unsaved') return undefined;
+    const timeout = window.setTimeout(() => { void handleSaveProject(false); }, 1500);
+    return () => window.clearTimeout(timeout);
+  }, [handleSaveProject, saveStatus]);
+
+  useEffect(() => {
+    if (selectedId) setSaveStatus('unsaved');
+  }, [activeColor, emissiveInt, metalness, opacity, roughness]);
 
   const handleResetPose = () => {
     engineRef.current.bonesMap.forEach((b) => b.rotation.set(0, 0, 0));
@@ -1816,6 +1861,10 @@ function AetherFormStudio() {
 
   const handleClearScene = () => {
     const eng = engineRef.current;
+    [...eng.undoStack, ...eng.redoStack].forEach((command) => command.dispose?.());
+    eng.undoStack = [];
+    eng.redoStack = [];
+    setHistoryInfo({ canUndo: false, canRedo: false });
     eng.objectsMap.forEach((o) => { eng.scene.remove(o); disposeMeshResources(o); });
     eng.objectsMap.clear(); eng.bonesMap.clear(); eng.boneGizmos.clear(); eng.rootBones = [];
     while (eng.bonesGroup.children.length) eng.bonesGroup.remove(eng.bonesGroup.children[0]);
