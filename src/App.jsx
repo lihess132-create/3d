@@ -20,9 +20,18 @@ import {
   subdivideGeometry1x, applyLocalLaplacian, smoothWeldedNormals,
 } from './utils/geometry.js';
 import { dbLoad, dbSave } from './utils/storage.js';
+import { evaluateModifierStack } from './utils/modifiers.js';
 import StudioErrorBoundary from './components/StudioErrorBoundary.jsx';
 
 // ============================================================================
+
+function disposeModifierBases(engine, root) {
+  root?.traverse((child) => {
+    const base = engine.modifierBaseGeometries.get(child.uuid);
+    if (base && base !== child.geometry) base.dispose();
+    engine.modifierBaseGeometries.delete(child.uuid);
+  });
+}
 
 function AetherFormStudio() {
   const [lang, setLang] = useState(() => localStorage.getItem('af3_lang') || 'ar');
@@ -99,6 +108,8 @@ function AetherFormStudio() {
 
   // Topology overlays
   const [topoOpts, setTopoOpts] = useState({ wire: false, cage: false, autoTris: false, opacity: 0.35, smoothFactor: 0.25 });
+  const [modifierRevision, setModifierRevision] = useState(0);
+  const [modifierType, setModifierType] = useState('subdivision');
 
   // Auto-rig & Pose & Keyframes
   const [rigTemplate, setRigTemplate] = useState('humanoid');
@@ -138,7 +149,7 @@ function AetherFormStudio() {
     wireOverlay: null, cageOverlay: null, triHighlight: null,
     skeletonHelper: null, bonesGroup: new THREE.Group(),
     bonesMap: new Map(), boneGizmos: new Map(), rootBones: [],
-    objectsMap: new Map(), previewGroup: new THREE.Group(),
+    objectsMap: new Map(), modifierBaseGeometries: new Map(), previewGroup: new THREE.Group(),
     activePointers: new Map(),
     isDrawing: false, isSculpting: false,
     currentPts: [], currentShapePts: [], stabPos: null,
@@ -157,6 +168,13 @@ function AetherFormStudio() {
     isPlayingRef: false, keyframesRef: [], animDurationRef: 2.0,
     activeLayerIdRef: 'layer-sculpt', layersRef: [{ id: 'layer-main', visible: true, locked: false }, { id: 'layer-sculpt', visible: true, locked: false }],
   });
+  const selectedModifierMesh = useMemo(() => {
+    const root = selectedId ? engineRef.current.objectsMap.get(selectedId) : null;
+    if (root?.isMesh) return root;
+    let mesh = null;
+    root?.traverse((child) => { if (!mesh && child.isMesh) mesh = child; });
+    return mesh;
+  }, [selectedId, modifierRevision]);
 
   useEffect(() => { engineRef.current.toolRef = tool; }, [tool]);
   useEffect(() => { engineRef.current.planeModeRef = planeMode; }, [planeMode]);
@@ -542,6 +560,23 @@ function AetherFormStudio() {
         const restored = await new THREE.ObjectLoader().parseAsync(project.data);
         if (cancelled || eng.objectsMap.size) return;
         restored.updateMatrixWorld(true);
+        restored.traverse((child) => {
+          const baseData = child.userData?.modifierBaseGeometry;
+          if (!child.isMesh || !baseData) return;
+          let baseGeometry;
+          try {
+            baseGeometry = new THREE.BufferGeometryLoader().parse(baseData);
+            const evaluated = evaluateModifierStack(baseGeometry, child.userData.modifiers || []);
+            child.geometry.dispose();
+            child.geometry = evaluated;
+            eng.modifierBaseGeometries.set(child.uuid, baseGeometry);
+          } catch (error) {
+            baseGeometry?.dispose();
+            delete child.userData.modifiers;
+            toast(error.message, 'error');
+          }
+          delete child.userData.modifierBaseGeometry;
+        });
         let repairedRigs = 0;
         restored.traverse((child) => {
           if (repairMissingSkinWeights(child, weightSharpness, sideMask)) repairedRigs++;
@@ -865,6 +900,10 @@ function AetherFormStudio() {
         if (selected?.isMesh) target = selected;
         else if (selected) selected.traverse((child) => { if (!target && child.isMesh) target = child; });
         if (!target) { toast(t.selectMeshFirst, 'warning'); return; }
+        if (eng.modifierBaseGeometries.has(target.uuid)) {
+          toast(isRTL ? 'طبّق المعدّلات قبل النحت على الشبكة.' : 'Apply the modifier stack before sculpting this mesh.', 'warning');
+          return;
+        }
         if (target.isSkinnedMesh) {
           toast(isRTL ? t.restPoseWarn : 'Rigged mesh detected. Reset the pose before topology or sculpt edits.', 'warning');
           handleResetPose();
@@ -1387,12 +1426,100 @@ function AetherFormStudio() {
     refreshSceneMeta();
   };
 
+  const rebuildModifierStack = (mesh, modifiers) => {
+    const eng = engineRef.current;
+    const existingBase = eng.modifierBaseGeometries.get(mesh.uuid);
+    const base = existingBase || new THREE.BufferGeometry().copy(mesh.geometry);
+    try {
+      const evaluated = evaluateModifierStack(base, modifiers);
+      if (!existingBase) eng.modifierBaseGeometries.set(mesh.uuid, base);
+      const previous = mesh.geometry;
+      mesh.geometry = evaluated;
+      if (previous !== base) previous.dispose();
+      mesh.userData.modifiers = modifiers;
+      setModifierRevision((revision) => revision + 1);
+      refreshSceneMeta();
+      refreshOverlays();
+    } catch (error) {
+      if (!existingBase) base.dispose();
+      toast(error.message, 'error');
+    }
+  };
+
+  const handleAddModifier = () => {
+    const mesh = selectedModifierMesh;
+    if (!mesh) { toast(t.selectMeshFirst, 'warning'); return; }
+    const defaults = {
+      subdivision: { levels: 1 },
+      mirror: { axis: 'x', offset: 0 },
+      smooth: { factor: 0.2 },
+      decimate: { keepRatio: 0.7 },
+    };
+    const modifier = { id: uid('modifier'), type: modifierType, enabled: true, ...defaults[modifierType] };
+    rebuildModifierStack(mesh, [...(mesh.userData.modifiers || []), modifier]);
+  };
+
+  const handleUpdateModifier = (id, changes) => {
+    const mesh = selectedModifierMesh;
+    if (!mesh) return;
+    const stack = (mesh.userData.modifiers || []).map((modifier) => (
+      modifier.id === id ? { ...modifier, ...changes } : modifier
+    ));
+    rebuildModifierStack(mesh, stack);
+  };
+
+  const handleRemoveModifier = (id) => {
+    const mesh = selectedModifierMesh;
+    if (!mesh) return;
+    const stack = (mesh.userData.modifiers || []).filter((modifier) => modifier.id !== id);
+    const base = engineRef.current.modifierBaseGeometries.get(mesh.uuid);
+    if (!stack.length && base) {
+      const evaluated = mesh.geometry;
+      mesh.geometry = base;
+      engineRef.current.modifierBaseGeometries.delete(mesh.uuid);
+      if (evaluated !== base) evaluated.dispose();
+      delete mesh.userData.modifiers;
+      setModifierRevision((revision) => revision + 1);
+      refreshSceneMeta();
+      refreshOverlays();
+      return;
+    }
+    rebuildModifierStack(mesh, stack);
+  };
+
+  const handleMoveModifier = (id, direction) => {
+    const mesh = selectedModifierMesh;
+    if (!mesh) return;
+    const stack = [...(mesh.userData.modifiers || [])];
+    const index = stack.findIndex((modifier) => modifier.id === id);
+    const nextIndex = index + direction;
+    if (index < 0 || nextIndex < 0 || nextIndex >= stack.length) return;
+    [stack[index], stack[nextIndex]] = [stack[nextIndex], stack[index]];
+    rebuildModifierStack(mesh, stack);
+  };
+
+  const handleApplyModifiers = () => {
+    const mesh = selectedModifierMesh;
+    if (!mesh || !mesh.userData.modifiers?.length) return;
+    const base = engineRef.current.modifierBaseGeometries.get(mesh.uuid);
+    base?.dispose();
+    engineRef.current.modifierBaseGeometries.delete(mesh.uuid);
+    delete mesh.userData.modifiers;
+    setModifierRevision((revision) => revision + 1);
+    refreshSceneMeta();
+    refreshOverlays();
+  };
+
   const handleSubdivideSelected = (deep = false) => {
     const eng = engineRef.current;
     const root = selectedId ? eng.objectsMap.get(selectedId) : null;
     let mesh = root?.isMesh ? root : null;
     if (!mesh && root) root.traverse((child) => { if (!mesh && child.isMesh) mesh = child; });
     if (!mesh?.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
+    if (eng.modifierBaseGeometries.has(mesh.uuid)) {
+      toast(isRTL ? 'طبّق المعدّلات قبل تعديل الشبكة مباشرة.' : 'Apply the modifier stack before editing topology.', 'warning');
+      return;
+    }
     let g = subdivideGeometry1x(mesh.geometry, topoOpts.smoothFactor);
     if (!g) { toast(t.triCapWarn, 'error'); return; }
     if (deep) {
@@ -1410,6 +1537,10 @@ function AetherFormStudio() {
     let mesh = root?.isMesh ? root : null;
     if (!mesh && root) root.traverse((child) => { if (!mesh && child.isMesh) mesh = child; });
     if (!mesh?.isMesh) { toast(t.selectMeshFirst, 'warning'); return; }
+    if (eng.modifierBaseGeometries.has(mesh.uuid)) {
+      toast(isRTL ? 'طبّق المعدّلات قبل تعديل الشبكة مباشرة.' : 'Apply the modifier stack before editing topology.', 'warning');
+      return;
+    }
     const target = clamp(Math.round(triangleTarget), 1000, HARD_TRI_CAP);
     let g = mesh.geometry;
     let iterations = 0;
@@ -1510,7 +1641,11 @@ function AetherFormStudio() {
         const skeleton = new THREE.Skeleton(allBones);
         skeleton.calculateInverses();
         skinned.bind(skeleton, skinned.matrixWorld.clone());
+        eng.modifierBaseGeometries.get(source.uuid)?.dispose();
+        eng.modifierBaseGeometries.delete(source.uuid);
+        delete skinned.userData.modifiers;
         parent.remove(source);
+        source.geometry.dispose();
         if (source === mesh) eng.objectsMap.set(selectedId, skinned);
       });
       refreshSceneMeta();
@@ -1560,6 +1695,19 @@ function AetherFormStudio() {
       };
       data.object.children = keepProjectObjects(data.object.children);
       data.object.children.forEach(removeGizmos);
+      const appendModifierBases = (objects) => {
+        objects?.forEach((object) => {
+          const base = eng.modifierBaseGeometries.get(object.uuid);
+          if (base) {
+            object.userData = {
+              ...object.userData,
+              modifierBaseGeometry: base.toJSON(),
+            };
+          }
+          appendModifierBases(object.children);
+        });
+      };
+      appendModifierBases(data.object.children);
       delete data.object.background;
       delete data.object.environment;
       await dbSave({
@@ -1865,12 +2013,30 @@ function AetherFormStudio() {
     eng.undoStack = [];
     eng.redoStack = [];
     setHistoryInfo({ canUndo: false, canRedo: false });
-    eng.objectsMap.forEach((o) => { eng.scene.remove(o); disposeMeshResources(o); });
+    eng.objectsMap.forEach((o) => {
+      eng.scene.remove(o);
+      disposeModifierBases(eng, o);
+      disposeMeshResources(o);
+    });
     eng.objectsMap.clear(); eng.bonesMap.clear(); eng.boneGizmos.clear(); eng.rootBones = [];
+    eng.modifierBaseGeometries.clear();
     while (eng.bonesGroup.children.length) eng.bonesGroup.remove(eng.bonesGroup.children[0]);
     if (eng.skeletonHelper) { eng.scene.remove(eng.skeletonHelper); eng.skeletonHelper = null; }
     setSelectedId(null); setSelectedBoneId(null); setKeyframes([]); setIsPlaying(false); setHasInteracted(false);
     refreshSceneMeta(); refreshBonesMeta(); refreshOverlays();
+  };
+
+  const handleDeleteObject = (id) => {
+    const eng = engineRef.current;
+    const object = eng.objectsMap.get(id);
+    if (!object) return;
+    eng.scene.remove(object);
+    disposeModifierBases(eng, object);
+    disposeMeshResources(object);
+    eng.objectsMap.delete(id);
+    if (selectedId === id) setSelectedId(null);
+    refreshSceneMeta();
+    refreshOverlays();
   };
 
   const handleJoystickNudge = (dx, dy) => {
@@ -2123,6 +2289,75 @@ function AetherFormStudio() {
                   </label>
                   <button onClick={handleIncreaseDensityToTarget} className="w-full py-2 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 font-semibold">{t.increaseDensity}</button>
                 </div>
+                <div className="pt-2 border-t border-[#283044] space-y-2">
+                  <div className="text-[11px] font-bold text-slate-300">{isRTL ? 'معدّلات غير تدميرية' : 'Non-destructive Modifiers'}</div>
+                  <div className="flex gap-1">
+                    <select value={modifierType} onChange={(e) => setModifierType(e.target.value)} className="min-w-0 flex-1 p-1.5 rounded border border-[#283044] bg-[#0d0f14]">
+                      <option value="subdivision">{isRTL ? 'تقسيم ناعم' : 'Subdivision'}</option>
+                      <option value="mirror">{isRTL ? 'تماثل' : 'Mirror'}</option>
+                      <option value="smooth">{isRTL ? 'تنعيم هندسي' : 'Smooth'}</option>
+                      <option value="decimate">{isRTL ? 'تقليل المضلعات' : 'Decimate'}</option>
+                    </select>
+                    <button onClick={handleAddModifier} disabled={!selectedModifierMesh} className="px-2 rounded border border-[#4f8cff]/40 text-[#4f8cff] disabled:opacity-40">{isRTL ? 'إضافة' : 'Add'}</button>
+                  </div>
+                  {!selectedModifierMesh && <p className="text-[10px] text-slate-500">{t.selectMeshFirst}</p>}
+                  {(selectedModifierMesh?.userData.modifiers || []).map((modifier, index, stack) => (
+                    <div key={modifier.id} className="space-y-1.5 rounded border border-[#283044] bg-[#0d0f14] p-2">
+                      <div className="flex items-center gap-1">
+                        <input type="checkbox" checked={modifier.enabled} onChange={(e) => handleUpdateModifier(modifier.id, { enabled: e.target.checked })} aria-label={isRTL ? 'تفعيل المعدّل' : 'Enable modifier'} />
+                        <span className="min-w-0 flex-1 truncate font-semibold">
+                          {modifier.type === 'subdivision' ? (isRTL ? 'تقسيم ناعم' : 'Subdivision')
+                            : modifier.type === 'mirror' ? (isRTL ? 'تماثل' : 'Mirror')
+                              : modifier.type === 'smooth' ? (isRTL ? 'تنعيم هندسي' : 'Smooth')
+                                : (isRTL ? 'تقليل المضلعات' : 'Decimate')}
+                        </span>
+                        <button onClick={() => handleMoveModifier(modifier.id, -1)} disabled={index === 0} aria-label={isRTL ? 'تحريك لأعلى' : 'Move up'} className="px-1 disabled:opacity-30">↑</button>
+                        <button onClick={() => handleMoveModifier(modifier.id, 1)} disabled={index === stack.length - 1} aria-label={isRTL ? 'تحريك لأسفل' : 'Move down'} className="px-1 disabled:opacity-30">↓</button>
+                        <button onClick={() => handleRemoveModifier(modifier.id)} aria-label={isRTL ? 'حذف المعدّل' : 'Remove modifier'} className="px-1 text-rose-300">×</button>
+                      </div>
+                      {modifier.type === 'subdivision' && (
+                        <label className="flex items-center justify-between gap-2 text-[10px]">
+                          <span>{isRTL ? 'المستوى' : 'Level'}</span>
+                          <select value={modifier.levels} onChange={(e) => handleUpdateModifier(modifier.id, { levels: +e.target.value })} className="p-1 rounded border border-[#283044] bg-[#151922]">
+                            <option value="1">1</option><option value="2">2</option>
+                          </select>
+                        </label>
+                      )}
+                      {modifier.type === 'mirror' && (
+                        <div className="flex gap-1">
+                          <select value={modifier.axis} onChange={(e) => handleUpdateModifier(modifier.id, { axis: e.target.value })} className="flex-1 p-1 rounded border border-[#283044] bg-[#151922]">
+                            <option value="x">X</option><option value="y">Y</option><option value="z">Z</option>
+                          </select>
+                          <label className="flex items-center gap-1">{isRTL ? 'إزاحة' : 'Offset'}
+                            <input type="number" step="0.1" value={modifier.offset} onChange={(e) => handleUpdateModifier(modifier.id, { offset: Number(e.target.value) })} className="w-16 p-1 rounded border border-[#283044] bg-[#151922]" />
+                          </label>
+                        </div>
+                      )}
+                      {modifier.type === 'smooth' && (
+                        <label className="flex items-center justify-between gap-2 text-[10px]">
+                          <span>{isRTL ? 'القوة' : 'Strength'}</span>
+                          <select value={modifier.factor} onChange={(e) => handleUpdateModifier(modifier.id, { factor: +e.target.value })} className="p-1 rounded border border-[#283044] bg-[#151922]">
+                            <option value="0.1">10%</option><option value="0.2">20%</option><option value="0.4">40%</option><option value="0.6">60%</option>
+                          </select>
+                        </label>
+                      )}
+                      {modifier.type === 'decimate' && (
+                        <label className="flex items-center justify-between gap-2 text-[10px]">
+                          <span>{isRTL ? 'الإبقاء على الرؤوس' : 'Keep vertices'}</span>
+                          <select value={modifier.keepRatio} onChange={(e) => handleUpdateModifier(modifier.id, { keepRatio: +e.target.value })} className="p-1 rounded border border-[#283044] bg-[#151922]">
+                            <option value="0.3">30%</option><option value="0.5">50%</option><option value="0.7">70%</option><option value="0.9">90%</option>
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                  ))}
+                  <button onClick={handleApplyModifiers} disabled={!selectedModifierMesh?.userData.modifiers?.length} className="w-full py-1.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 disabled:opacity-40">
+                    {isRTL ? 'تطبيق المعدّلات على الشبكة' : 'Apply Modifiers'}
+                  </button>
+                  <p className="text-[9px] leading-relaxed text-slate-500">
+                    {isRTL ? 'التقسيم محدود بمستويين، ويمنع النظام تجاوز حد المثلثات. تقليل المضلعات لا يدعم الشبكات المرتبطة بالعظام أو مفاتيح الشكل.' : 'Subdivision is limited to two levels and respects the triangle cap. Decimate is unavailable for skinned meshes and shape keys.'}
+                  </p>
+                </div>
               </div>
             )}
 
@@ -2220,7 +2455,7 @@ function AetherFormStudio() {
                     <div className="min-w-0"><div className="truncate font-medium">{o.name}</div><div className="text-[9px] text-slate-500">{o.tris} tris {o.isSkinned ? '• Rigged' : ''}</div></div>
                     <div className="flex gap-1">
                       <button onClick={(e) => { e.stopPropagation(); const obj = engineRef.current.objectsMap.get(o.id); if (obj) { obj.visible = !obj.visible; refreshSceneMeta(); } }}>{o.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}</button>
-                      <button onClick={(e) => { e.stopPropagation(); const obj = engineRef.current.objectsMap.get(o.id); if (obj) { engineRef.current.scene.remove(obj); disposeMeshResources(obj); engineRef.current.objectsMap.delete(o.id); refreshSceneMeta(); } }} className="hover:text-rose-400"><Trash2 className="w-3.5 h-3.5" /></button>
+                      <button onClick={(e) => { e.stopPropagation(); handleDeleteObject(o.id); }} className="hover:text-rose-400"><Trash2 className="w-3.5 h-3.5" /></button>
                     </div>
                   </div>
                 ))}
